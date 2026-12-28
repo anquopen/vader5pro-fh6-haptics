@@ -1,0 +1,4 @@
+# The release .exe must stay portable: link the C runtime statically for the
+# GNU toolchain used to produce the bundled build. (Ignored by MSVC builds.)
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "target-feature=+crt-static"]

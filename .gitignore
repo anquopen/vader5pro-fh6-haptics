@@ -1,0 +1,5 @@
+target/
+dist/
+*.log
+*.log.1
+config.json
