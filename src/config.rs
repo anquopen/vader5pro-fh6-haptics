@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -54,13 +55,19 @@ pub struct Config {
     pub rpm_rt_max: u8,
     /// Optional redline pulse frequency in Hz; 0.0 = steady rising hum, 8.0 = soft modulation.
     pub rpm_pulse_hz: f32,
+    /// Redline pulse depth: 0.0 = steady, 0.35 = soft (65..100%), 1.0 = full 0..100% modulation.
+    pub rpm_pulse_depth: f32,
+    /// Redline pulse shape: "sine" (smooth) or "square" (punch).
+    pub rpm_pulse_shape: String,
+    /// Redline pulse duty cycle for "square" (0.10..=0.90 on-time share).
+    pub rpm_pulse_duty: f32,
 
     // ------------------------------------------------------------------
     // Gear shift pulse on RT (one-shot kick on an upshift under throttle)
     // ------------------------------------------------------------------
     /// Enable a short one-shot pulse on RT when the car upshifts under throttle.
     pub shift_pulse_enabled: bool,
-    /// Shift pulse output in 0..255 units (capped by rt_max).
+    /// Shift pulse overlay output in 0..255 units; independent of `rt_max`.
     pub shift_pulse_strength: u8,
     /// Shift pulse duration in milliseconds.
     pub shift_pulse_ms: u64,
@@ -118,24 +125,30 @@ pub struct Config {
 
     /// LT outputs below this 0..255 value are forced to zero (default 8).
     pub lt_min_active: u8,
-    /// LT response curve: output = raw^lt_gamma * lt_max (default 1.3).
+    /// LT response curve: output = raw^lt_gamma * lt_max (default 1.0).
     pub lt_gamma: f32,
     /// LT attack EMA coefficient (0.01..1, default 1.0 = no smoothing).
     pub lt_attack: f32,
-    /// LT release EMA coefficient (0..1, default 1.0 = no smoothing).
+    /// LT release EMA coefficient (0..1, default 0.8).
     pub lt_release: f32,
     /// Maximum LT increase per tick in 0..255 units (default 255 = no limit).
     pub lt_slew_up: f32,
-    /// Optional ABS pulse frequency on LT in Hz; 0.0 = steady, 8..12 = soft pulsing.
+    /// Optional ABS pulse frequency on LT in Hz; 0.0 = steady, 6..12 = soft pulsing (default 7.5).
     pub lt_abs_pulse_hz: f32,
+    /// ABS pulse depth: 0.0 = steady, 0.35 = soft (65..100%), 1.0 = full 0..100% modulation.
+    pub lt_abs_pulse_depth: f32,
+    /// ABS pulse shape: "sine" (smooth) or "square" (punch).
+    pub lt_abs_pulse_shape: String,
+    /// ABS pulse duty cycle for "square" (0.10..=0.90 on-time share).
+    pub lt_abs_pulse_duty: f32,
 
-    /// RT outputs below this 0..255 value are forced to zero (default 8).
+    /// RT outputs below this 0..255 value are forced to zero (default 16).
     pub rt_min_active: u8,
-    /// RT response curve: output = raw^rt_gamma * rt_max (default 1.3).
+    /// RT response curve: output = raw^rt_gamma * rt_max (default 1.6).
     pub rt_gamma: f32,
     /// RT attack EMA coefficient (0.01..1, default 1.0 = no smoothing).
     pub rt_attack: f32,
-    /// RT release EMA coefficient (0..1, default 1.0 = no smoothing).
+    /// RT release EMA coefficient (0..1, default 0.8).
     pub rt_release: f32,
     /// Maximum RT increase per tick in 0..255 units (default 255 = no limit).
     pub rt_slew_up: f32,
@@ -228,17 +241,20 @@ impl Default for Config {
             brake_deadzone: 0.08,
             throttle_deadzone: 0.08,
             slip_deadzone: 0.85,
-            lt_slip_full: 6.0,
-            rt_slip_full: 12.0,
+            lt_slip_full: 4.0,
+            rt_slip_full: 18.0,
 
             rpm_enabled: true,
-            rpm_start_ratio: 0.86,
-            rpm_full_ratio: 0.95,
-            rpm_rt_max: 55,
-            rpm_pulse_hz: 0.0,
+            rpm_start_ratio: 0.92,
+            rpm_full_ratio: 0.97,
+            rpm_rt_max: 75,
+            rpm_pulse_hz: 7.5,
+            rpm_pulse_depth: 0.35,
+            rpm_pulse_shape: "sine".to_string(),
+            rpm_pulse_duty: 0.50,
 
-            shift_pulse_enabled: false,
-            shift_pulse_strength: 45,
+            shift_pulse_enabled: true,
+            shift_pulse_strength: 140,
             shift_pulse_ms: 65,
 
             top_speed_enabled: false,
@@ -260,20 +276,23 @@ impl Default for Config {
             lt_enabled: true,
             rt_slip_enabled: true,
 
-            // Default preset calibrated on real FH6 logs: soft ABS-only LT, instant RT,
-            // quieter surface rumble and measured grip smoothing.
+            // Default preset: readable 7.5 Hz ABS pulse and a stronger RT channel
+            // with shaped/pulsing redline and an upshift kick independent of rt_max.
             lt_max: 95,
-            rt_max: 80,
+            rt_max: 140,
             lt_min_active: 8,
-            lt_gamma: 1.3,
-            lt_attack: 0.50,
-            lt_release: 0.28,
-            lt_slew_up: 28.0,
-            lt_abs_pulse_hz: 10.0,
-            rt_min_active: 8,
-            rt_gamma: 1.3,
+            lt_gamma: 1.0,
+            lt_attack: 1.0,
+            lt_release: 0.8,
+            lt_slew_up: 255.0,
+            lt_abs_pulse_hz: 7.5,
+            lt_abs_pulse_depth: 0.35,
+            lt_abs_pulse_shape: "sine".to_string(),
+            lt_abs_pulse_duty: 0.50,
+            rt_min_active: 16,
+            rt_gamma: 1.6,
             rt_attack: 1.0,
-            rt_release: 1.0,
+            rt_release: 0.8,
             rt_slew_up: 255.0,
 
             rumble_enabled: true,
@@ -288,7 +307,7 @@ impl Default for Config {
             grip_gamma: 1.2,
             grip_deadzone: 0.04,
             grip_gain: 1.1,
-            grip_rumble_gain: 0.25,
+            grip_rumble_gain: 0.5,
             grip_impact_gain: 1.1,
             impact_full_m: 0.055,
             grip_attack: 0.36,
@@ -374,6 +393,9 @@ struct ConfigDe {
     rpm_full_ratio: f32,
     rpm_rt_max: u8,
     rpm_pulse_hz: f32,
+    rpm_pulse_depth: f32,
+    rpm_pulse_shape: String,
+    rpm_pulse_duty: f32,
     shift_pulse_enabled: bool,
     shift_pulse_strength: u8,
     shift_pulse_ms: u64,
@@ -401,6 +423,9 @@ struct ConfigDe {
     lt_release: f32,
     lt_slew_up: f32,
     lt_abs_pulse_hz: f32,
+    lt_abs_pulse_depth: f32,
+    lt_abs_pulse_shape: String,
+    lt_abs_pulse_duty: f32,
     rt_min_active: u8,
     rt_gamma: f32,
     rt_attack: f32,
@@ -456,6 +481,9 @@ impl Default for ConfigDe {
             rpm_full_ratio: c.rpm_full_ratio,
             rpm_rt_max: c.rpm_rt_max,
             rpm_pulse_hz: c.rpm_pulse_hz,
+            rpm_pulse_depth: c.rpm_pulse_depth,
+            rpm_pulse_shape: c.rpm_pulse_shape,
+            rpm_pulse_duty: c.rpm_pulse_duty,
             shift_pulse_enabled: c.shift_pulse_enabled,
             shift_pulse_strength: c.shift_pulse_strength,
             shift_pulse_ms: c.shift_pulse_ms,
@@ -483,6 +511,9 @@ impl Default for ConfigDe {
             lt_release: c.lt_release,
             lt_slew_up: c.lt_slew_up,
             lt_abs_pulse_hz: c.lt_abs_pulse_hz,
+            lt_abs_pulse_depth: c.lt_abs_pulse_depth,
+            lt_abs_pulse_shape: c.lt_abs_pulse_shape,
+            lt_abs_pulse_duty: c.lt_abs_pulse_duty,
             rt_min_active: c.rt_min_active,
             rt_gamma: c.rt_gamma,
             rt_attack: c.rt_attack,
@@ -539,6 +570,9 @@ impl From<ConfigDe> for Config {
             rpm_full_ratio: d.rpm_full_ratio,
             rpm_rt_max: d.rpm_rt_max,
             rpm_pulse_hz: d.rpm_pulse_hz,
+            rpm_pulse_depth: d.rpm_pulse_depth,
+            rpm_pulse_shape: d.rpm_pulse_shape,
+            rpm_pulse_duty: d.rpm_pulse_duty,
             shift_pulse_enabled: d.shift_pulse_enabled,
             shift_pulse_strength: d.shift_pulse_strength,
             shift_pulse_ms: d.shift_pulse_ms,
@@ -566,6 +600,9 @@ impl From<ConfigDe> for Config {
             lt_release: d.lt_release,
             lt_slew_up: d.lt_slew_up,
             lt_abs_pulse_hz: d.lt_abs_pulse_hz,
+            lt_abs_pulse_depth: d.lt_abs_pulse_depth,
+            lt_abs_pulse_shape: d.lt_abs_pulse_shape,
+            lt_abs_pulse_duty: d.lt_abs_pulse_duty,
             rt_min_active: d.rt_min_active,
             rt_gamma: d.rt_gamma,
             rt_attack: d.rt_attack,
@@ -638,6 +675,11 @@ impl Config {
         self.rpm_full_ratio = finite_or(self.rpm_full_ratio, defaults.rpm_full_ratio)
             .clamp((self.rpm_start_ratio + 0.01).min(1.5), 1.5);
         self.rpm_pulse_hz = finite_or(self.rpm_pulse_hz, defaults.rpm_pulse_hz).clamp(0.0, 40.0);
+        self.rpm_pulse_depth =
+            finite_or(self.rpm_pulse_depth, defaults.rpm_pulse_depth).clamp(0.0, 1.0);
+        self.rpm_pulse_shape = normalize_pulse_shape(&self.rpm_pulse_shape);
+        self.rpm_pulse_duty =
+            finite_or(self.rpm_pulse_duty, defaults.rpm_pulse_duty).clamp(0.10, 0.90);
 
         // Shift pulse.
         self.shift_pulse_ms = self.shift_pulse_ms.clamp(0, 1000);
@@ -684,6 +726,11 @@ impl Config {
         self.rt_slew_up = finite_or(self.rt_slew_up, defaults.rt_slew_up).clamp(0.0, 255.0);
         self.lt_abs_pulse_hz =
             finite_or(self.lt_abs_pulse_hz, defaults.lt_abs_pulse_hz).clamp(0.0, 40.0);
+        self.lt_abs_pulse_depth =
+            finite_or(self.lt_abs_pulse_depth, defaults.lt_abs_pulse_depth).clamp(0.0, 1.0);
+        self.lt_abs_pulse_shape = normalize_pulse_shape(&self.lt_abs_pulse_shape);
+        self.lt_abs_pulse_duty =
+            finite_or(self.lt_abs_pulse_duty, defaults.lt_abs_pulse_duty).clamp(0.10, 0.90);
 
         // Grip toggles and drift balance.
         self.rumble_min_speed_kmh =
@@ -756,6 +803,13 @@ fn strip_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
+fn normalize_pulse_shape(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "square" => "square".to_string(),
+        _ => "sine".to_string(),
+    }
+}
+
 /// Parses JSON text (tolerating a UTF-8 BOM) with legacy field migration and clamping.
 pub fn parse_str(text: &str) -> Result<Config, String> {
     let parsed: Config =
@@ -770,15 +824,51 @@ pub fn load(path: &Path) -> Result<Config, String> {
 }
 
 /// Saves the config as pretty JSON, creating parent directories when needed.
+/// The write is atomic: data goes to `config.json.<pid>.tmp` in the same
+/// directory (flush + sync_all, file closed), then renamed over the target.
+/// A failed write removes the temporary file and leaves the old config intact.
 pub fn save(path: &Path, config: &Config) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("не удалось создать {}: {e}", parent.display()))?;
-        }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("не удалось создать {}: {e}", parent.display()))?;
     }
     let text = config.to_json_pretty()?;
-    fs::write(path, text).map_err(|e| format!("не удалось записать {}: {e}", path.display()))
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config.json");
+    let tmp_name = format!("{file_name}.{}.tmp", std::process::id());
+    let tmp_path = match parent {
+        Some(parent) => parent.join(&tmp_name),
+        None => PathBuf::from(&tmp_name),
+    };
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(text.as_bytes())?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("не удалось записать {}: {e}", path.display()));
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("не удалось заменить {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+/// Automatic save on exit. A file that exists but cannot be loaded (typo in a
+/// hand edit) is left untouched; returns `Ok(false)` in that case. The explicit
+/// "Save" button keeps using [`save`] and may overwrite it.
+pub fn save_on_exit(path: &Path, config: &Config) -> Result<bool, String> {
+    if path.exists() && load(path).is_err() {
+        return Ok(false);
+    }
+    save(path, config).map(|()| true)
 }
 
 pub fn write_default_if_missing(path: &Path) -> Result<bool, String> {
@@ -827,6 +917,13 @@ impl ConfigWatcher {
         self.last_check = Instant::now();
     }
 
+    /// Synchronizes the watcher after the app itself wrote `config.json`, so
+    /// the next poll does not mistake the fresh file for an external edit.
+    pub fn mark_saved(&mut self) {
+        self.stamp = file_stamp(&self.path);
+        self.last_check = Instant::now();
+    }
+
     /// Re-reads the file only when its timestamp/size changed. A parse error keeps
     /// the previous configuration in the caller and is reported exactly once per edit.
     pub fn poll(&mut self) -> Option<Result<Config, String>> {
@@ -863,15 +960,18 @@ mod tests {
         assert_eq!(c.bind_addr, "127.0.0.1:20440");
         assert_eq!(c.send_rate_hz, 30);
 
-        // Calibrated Default / «Основной» preset from live FH6 logs:
-        // soft ABS-only LT, instant RT, quieter surface rumble, measured grip smoothing.
+        // Default / «Основной» preset: readable 7.5 Hz ABS pulse, stronger RT
+        // with shaped/pulsing redline and an upshift kick independent of rt_max.
         assert_eq!(c.slip_deadzone, 0.85);
-        assert_eq!(c.lt_slip_full, 6.0);
-        assert_eq!(c.rt_slip_full, 12.0);
-        assert_eq!(c.rpm_start_ratio, 0.86);
-        assert_eq!(c.rpm_full_ratio, 0.95);
-        assert_eq!(c.rpm_rt_max, 55);
-        assert_eq!(c.rpm_pulse_hz, 0.0);
+        assert_eq!(c.lt_slip_full, 4.0);
+        assert_eq!(c.rt_slip_full, 18.0);
+        assert_eq!(c.rpm_start_ratio, 0.92);
+        assert_eq!(c.rpm_full_ratio, 0.97);
+        assert_eq!(c.rpm_rt_max, 75);
+        assert_eq!(c.rpm_pulse_hz, 7.5);
+        assert_eq!(c.rpm_pulse_depth, 0.35);
+        assert_eq!(c.rpm_pulse_shape, "sine");
+        assert_eq!(c.rpm_pulse_duty, 0.50);
         assert_eq!(c.crash_accel_threshold, 42.0);
         assert_eq!(c.crash_accel_full, 130.0);
         assert_eq!(c.crash_grip_max, 255);
@@ -879,25 +979,28 @@ mod tests {
         assert_eq!(c.crash_decay_ms, 160);
         assert_eq!(c.crash_impact_threshold, 0.065);
         assert_eq!(c.lt_max, 95);
-        assert_eq!(c.rt_max, 80);
+        assert_eq!(c.rt_max, 140);
         assert_eq!(c.lt_min_active, 8);
-        assert_eq!(c.lt_gamma, 1.3);
-        assert_eq!(c.lt_attack, 0.50);
-        assert_eq!(c.lt_release, 0.28);
-        assert_eq!(c.lt_slew_up, 28.0);
-        assert_eq!(c.lt_abs_pulse_hz, 10.0);
-        assert_eq!(c.rt_min_active, 8);
-        assert_eq!(c.rt_gamma, 1.3);
+        assert_eq!(c.lt_gamma, 1.0);
+        assert_eq!(c.lt_attack, 1.0);
+        assert_eq!(c.lt_release, 0.8);
+        assert_eq!(c.lt_slew_up, 255.0);
+        assert_eq!(c.lt_abs_pulse_hz, 7.5);
+        assert_eq!(c.lt_abs_pulse_depth, 0.35);
+        assert_eq!(c.lt_abs_pulse_shape, "sine");
+        assert_eq!(c.lt_abs_pulse_duty, 0.50);
+        assert_eq!(c.rt_min_active, 16);
+        assert_eq!(c.rt_gamma, 1.6);
         assert_eq!(c.rt_attack, 1.0);
-        assert_eq!(c.rt_release, 1.0);
+        assert_eq!(c.rt_release, 0.8);
         assert_eq!(c.rt_slew_up, 255.0);
 
         // New feature toggles and defaults.
         assert!(c.lt_enabled);
         assert!(c.rt_slip_enabled);
         assert!(c.rpm_enabled);
-        assert!(!c.shift_pulse_enabled);
-        assert_eq!(c.shift_pulse_strength, 45);
+        assert!(c.shift_pulse_enabled);
+        assert_eq!(c.shift_pulse_strength, 140);
         assert_eq!(c.shift_pulse_ms, 65);
         assert!(!c.top_speed_enabled);
         assert_eq!(c.top_speed_start_kmh, 280.0);
@@ -921,13 +1024,13 @@ mod tests {
         assert_eq!(c.ui_scale_percent, 100);
         assert!(c.ui_animations);
 
-        // Calibrated grip defaults: quiet surface rumble (0.25) with measured smoothing.
+        // Default grip tuning: audible road rumble (0.5) with measured smoothing.
         assert_eq!(c.grip_max, 210);
         assert_eq!(c.grip_min_active, 22);
         assert_eq!(c.grip_gamma, 1.2);
         assert_eq!(c.grip_deadzone, 0.04);
         assert_eq!(c.grip_gain, 1.1);
-        assert_eq!(c.grip_rumble_gain, 0.25);
+        assert_eq!(c.grip_rumble_gain, 0.5);
         assert_eq!(c.grip_impact_gain, 1.1);
         assert_eq!(c.impact_full_m, 0.055);
         assert_eq!(c.grip_attack, 0.36);
@@ -974,6 +1077,12 @@ mod tests {
             "lt_release": 2.0,
             "lt_slew_up": 999.0,
             "lt_abs_pulse_hz": 999.0,
+            "lt_abs_pulse_depth": 5.0,
+            "lt_abs_pulse_shape": " TRIANGLE ",
+            "lt_abs_pulse_duty": 0.0,
+            "rpm_pulse_depth": -2.0,
+            "rpm_pulse_shape": " SQUARE ",
+            "rpm_pulse_duty": 99.0,
             "rt_attack": 0.0,
             "rt_release": 2.0,
             "rt_slew_up": 999.0,
@@ -1035,6 +1144,12 @@ mod tests {
         assert_eq!(c.lt_release, 1.0);
         assert_eq!(c.lt_slew_up, 255.0);
         assert_eq!(c.lt_abs_pulse_hz, 40.0);
+        assert_eq!(c.lt_abs_pulse_depth, 1.0);
+        assert_eq!(c.lt_abs_pulse_shape, "sine");
+        assert_eq!(c.lt_abs_pulse_duty, 0.10);
+        assert_eq!(c.rpm_pulse_depth, 0.0);
+        assert_eq!(c.rpm_pulse_shape, "square");
+        assert_eq!(c.rpm_pulse_duty, 0.90);
         assert_eq!(c.rt_attack, 0.01);
         assert_eq!(c.rt_release, 1.0);
         assert_eq!(c.rt_slew_up, 255.0);
@@ -1144,10 +1259,13 @@ mod tests {
         }"#;
         let c = parse_str(text).unwrap();
         assert_eq!(c.send_rate_hz, 45);
-        assert_eq!(c.rpm_start_ratio, 0.86);
-        assert_eq!(c.rpm_full_ratio, 0.95);
-        assert_eq!(c.rpm_rt_max, 55);
-        assert_eq!(c.rpm_pulse_hz, 0.0);
+        assert_eq!(c.rpm_start_ratio, 0.92);
+        assert_eq!(c.rpm_full_ratio, 0.97);
+        assert_eq!(c.rpm_rt_max, 75);
+        assert_eq!(c.rpm_pulse_hz, 7.5);
+        assert_eq!(c.rpm_pulse_depth, 0.35);
+        assert_eq!(c.rpm_pulse_shape, "sine");
+        assert_eq!(c.rpm_pulse_duty, 0.50);
         assert_eq!(c.crash_accel_threshold, 42.0);
         assert_eq!(c.crash_accel_full, 130.0);
         assert_eq!(c.crash_grip_max, 255);
@@ -1155,24 +1273,32 @@ mod tests {
         assert_eq!(c.crash_decay_ms, 160);
         assert_eq!(c.crash_impact_threshold, 0.065);
         assert_eq!(c.crash_side_balance, 0.40);
+        assert_eq!(c.lt_slip_full, 4.0);
+        assert_eq!(c.rt_slip_full, 18.0);
         assert_eq!(c.lt_max, 95);
-        assert_eq!(c.rt_max, 80);
+        assert_eq!(c.rt_max, 140);
         assert_eq!(c.lt_min_active, 8);
-        assert_eq!(c.lt_gamma, 1.3);
-        assert_eq!(c.lt_attack, 0.50);
-        assert_eq!(c.lt_release, 0.28);
-        assert_eq!(c.lt_slew_up, 28.0);
-        assert_eq!(c.lt_abs_pulse_hz, 10.0);
-        assert_eq!(c.rt_min_active, 8);
-        assert_eq!(c.rt_gamma, 1.3);
+        assert_eq!(c.lt_gamma, 1.0);
+        assert_eq!(c.lt_attack, 1.0);
+        assert_eq!(c.lt_release, 0.8);
+        assert_eq!(c.lt_slew_up, 255.0);
+        assert_eq!(c.lt_abs_pulse_hz, 7.5);
+        assert_eq!(c.lt_abs_pulse_depth, 0.35);
+        assert_eq!(c.lt_abs_pulse_shape, "sine");
+        assert_eq!(c.lt_abs_pulse_duty, 0.50);
+        assert_eq!(c.rt_min_active, 16);
+        assert_eq!(c.rt_gamma, 1.6);
         assert_eq!(c.rt_attack, 1.0);
-        assert_eq!(c.rt_release, 1.0);
+        assert_eq!(c.rt_release, 0.8);
         assert_eq!(c.rt_slew_up, 255.0);
+        assert!(c.shift_pulse_enabled);
+        assert_eq!(c.shift_pulse_strength, 140);
+        assert_eq!(c.shift_pulse_ms, 65);
         assert_eq!(c.grip_max, 210);
         assert_eq!(c.grip_min_active, 22);
         assert_eq!(c.grip_gamma, 1.2);
         assert_eq!(c.grip_gain, 1.1);
-        assert_eq!(c.grip_rumble_gain, 0.25);
+        assert_eq!(c.grip_rumble_gain, 0.5);
         assert_eq!(c.grip_impact_gain, 1.1);
         assert_eq!(c.grip_attack, 0.36);
         assert_eq!(c.grip_release, 0.18);
@@ -1262,12 +1388,26 @@ mod tests {
         assert_eq!(c.keepalive_ms, 1000);
         assert!(c.log_file);
         assert_eq!(c.watchdog_ms, 300);
-        assert_eq!(c.lt_attack, 0.50);
-        assert_eq!(c.lt_release, 0.28);
-        assert_eq!(c.lt_slew_up, 28.0);
-        assert_eq!(c.lt_abs_pulse_hz, 10.0);
+        assert_eq!(c.lt_attack, 1.0);
+        assert_eq!(c.lt_release, 0.8);
+        assert_eq!(c.lt_slew_up, 255.0);
+        assert_eq!(c.lt_abs_pulse_hz, 7.5);
+        assert_eq!(c.lt_abs_pulse_depth, 0.35);
+        assert_eq!(c.lt_abs_pulse_shape, "sine");
+        assert_eq!(c.lt_abs_pulse_duty, 0.50);
+        assert_eq!(c.rt_max, 140);
+        assert_eq!(c.rt_min_active, 16);
+        assert_eq!(c.rt_gamma, 1.6);
         assert_eq!(c.rt_attack, 1.0);
-        assert_eq!(c.grip_rumble_gain, 0.25);
+        assert_eq!(c.rt_release, 0.8);
+        assert_eq!(c.rt_slip_full, 18.0);
+        assert_eq!(c.rpm_pulse_hz, 7.5);
+        assert_eq!(c.rpm_pulse_depth, 0.35);
+        assert_eq!(c.rpm_pulse_shape, "sine");
+        assert_eq!(c.rpm_pulse_duty, 0.50);
+        assert_eq!(c.shift_pulse_strength, 140);
+        assert_eq!(c.shift_pulse_ms, 65);
+        assert_eq!(c.grip_rumble_gain, 0.5);
         assert_eq!(c.ui_font, "google_sans");
         assert_eq!(c.ui_lang, "ru");
         assert_eq!(c.drift_side_balance, 0.65);
@@ -1279,6 +1419,50 @@ mod tests {
         assert_eq!(c, Config::default());
         let c = c.sanitized();
         assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn exit_save_keeps_a_broken_file() {
+        let dir = std::env::temp_dir().join("vader5_fh6_config_exit_save");
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("config.json");
+        let broken = "{ \"lt_max\": 120, }";
+        fs::write(&path, broken).unwrap();
+        assert!(!save_on_exit(&path, &Config::default()).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+        fs::write(&path, "{}").unwrap();
+        assert!(save_on_exit(&path, &Config::default()).unwrap());
+        assert_eq!(load(&path).unwrap(), Config::default());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn atomic_save_overwrites_in_place_without_leaving_temp_files() {
+        let dir = std::env::temp_dir().join("vader5_fh6_config_atomic_save");
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+        let first = Config {
+            lt_max: 90,
+            ..Config::default()
+        };
+        save(&path, &first).unwrap();
+        let second = Config {
+            lt_max: 120,
+            ..Config::default()
+        };
+        save(&path, &second).unwrap();
+        assert_eq!(load(&path).unwrap(), second);
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1301,6 +1485,12 @@ mod tests {
         c.lt_attack = 0.55;
         c.rt_release = 0.4;
         c.lt_abs_pulse_hz = 9.5;
+        c.lt_abs_pulse_depth = 0.8;
+        c.lt_abs_pulse_shape = "square".into();
+        c.lt_abs_pulse_duty = 0.25;
+        c.rpm_pulse_depth = 0.6;
+        c.rpm_pulse_shape = "square".into();
+        c.rpm_pulse_duty = 0.75;
         c.top_speed_enabled = true;
         c.top_speed_target = "both".into();
         c.drift_side_balance = 0.9;
@@ -1311,6 +1501,8 @@ mod tests {
         assert!(!text.contains("trigger_attack"));
         assert!(text.contains("\"lt_attack\""));
         assert!(text.contains("\"top_speed_target\""));
+        assert!(text.contains("\"lt_abs_pulse_shape\""));
+        assert!(text.contains("\"rpm_pulse_duty\""));
         let _ = fs::remove_file(path);
     }
 }

@@ -88,6 +88,28 @@ impl TopSpeedTarget {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PulseShape {
+    Sine,
+    Square,
+}
+
+impl PulseShape {
+    pub fn from_config(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "square" => Self::Square,
+            _ => Self::Sine,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sine => "sine",
+            Self::Square => "square",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct HapticParams {
     pub brake_deadzone: f32,
@@ -104,6 +126,9 @@ pub struct HapticParams {
     pub rpm_full_ratio: f32,
     pub rpm_rt_max: f32,
     pub rpm_pulse_hz: f32,
+    pub rpm_pulse_depth: f32,
+    pub rpm_pulse_shape: PulseShape,
+    pub rpm_pulse_duty: f32,
 
     pub shift_pulse_enabled: bool,
     pub shift_pulse_strength: f32,
@@ -132,6 +157,9 @@ pub struct HapticParams {
     pub lt_release: f32,
     pub lt_slew_up: f32,
     pub lt_abs_pulse_hz: f32,
+    pub lt_abs_pulse_depth: f32,
+    pub lt_abs_pulse_shape: PulseShape,
+    pub lt_abs_pulse_duty: f32,
 
     pub rt_max: f32,
     pub rt_min_active: f32,
@@ -185,6 +213,9 @@ impl From<&Config> for HapticParams {
             rpm_full_ratio: c.rpm_full_ratio,
             rpm_rt_max: f32::from(c.rpm_rt_max),
             rpm_pulse_hz: c.rpm_pulse_hz,
+            rpm_pulse_depth: c.rpm_pulse_depth,
+            rpm_pulse_shape: PulseShape::from_config(&c.rpm_pulse_shape),
+            rpm_pulse_duty: c.rpm_pulse_duty,
 
             shift_pulse_enabled: c.shift_pulse_enabled,
             shift_pulse_strength: f32::from(c.shift_pulse_strength),
@@ -213,6 +244,9 @@ impl From<&Config> for HapticParams {
             lt_release: c.lt_release,
             lt_slew_up: c.lt_slew_up,
             lt_abs_pulse_hz: c.lt_abs_pulse_hz,
+            lt_abs_pulse_depth: c.lt_abs_pulse_depth,
+            lt_abs_pulse_shape: PulseShape::from_config(&c.lt_abs_pulse_shape),
+            lt_abs_pulse_duty: c.lt_abs_pulse_duty,
 
             rt_max: f32::from(c.rt_max),
             rt_min_active: f32::from(c.rt_min_active),
@@ -289,11 +323,10 @@ impl CrashAccelEstimator {
         let mut crash_accel = horizontal.max(vertical);
 
         if let (Some(prev_speed), Some(prev_ts)) = (self.prev_speed_ms, self.prev_timestamp_ms) {
-            if let Some(dt_ms) = t.timestamp_ms.checked_sub(prev_ts) {
-                if (1..=250).contains(&dt_ms) {
-                    let speed_drop = (prev_speed - speed).max(0.0) / (dt_ms as f32 / 1000.0);
-                    crash_accel = crash_accel.max(speed_drop);
-                }
+            let dt_ms = t.timestamp_ms.wrapping_sub(prev_ts);
+            if (1..=250).contains(&dt_ms) {
+                let speed_drop = (prev_speed - speed).max(0.0) / (dt_ms as f32 / 1000.0);
+                crash_accel = crash_accel.max(speed_drop);
             }
         }
 
@@ -401,6 +434,30 @@ impl CrashEnvelope {
     }
 }
 
+/// Per-packet raw inputs accumulated between two output ticks, so short
+/// suspension impacts, slip/rumble spikes and trigger peaks arriving at the
+/// game's frame rate (60/144 Hz) are not lost at the 30 Hz output rate.
+#[derive(Debug, Default, Clone, Copy)]
+struct PendingPeaks {
+    has_samples: bool,
+    /// Gated SurfaceRumble signal per side (deadzone, curve and speed gate applied).
+    rumble: [f32; 2],
+    /// Suspension delta in metres per side, normalized to the 60 Hz reference frame.
+    impact: [f32; 2],
+    /// Own-side drift slip response 0..1 per side.
+    grip_slip_own: [f32; 2],
+    /// Brake gate * slip response (0..1) for LT.
+    lt_raw: f32,
+    /// Throttle gate * slip response (0..1) for RT.
+    rt_raw: f32,
+}
+
+impl PendingPeaks {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 pub struct HapticsEngine {
     params: HapticParams,
     /// Smoothed output in output units for all four channels.
@@ -417,6 +474,11 @@ pub struct HapticsEngine {
     crash_detector: CrashDetector,
     /// Strongest pending crash candidate since the last tick.
     pending_crash: Option<[f32; 2]>,
+    /// Peaks latched from UDP packets received since the last output tick.
+    pending_peaks: PendingPeaks,
+    /// Previous suspension sample/timestamp seen by `observe_packet` (per-packet impact delta).
+    prev_packet_susp_m: Option<[f32; 4]>,
+    prev_packet_ts_ms: Option<u32>,
     /// Hold/decay envelope for the crash grip overlay (L, R).
     crash_envelope: CrashEnvelope,
     /// Number of applied crash triggers since engine creation (diagnostics/tests).
@@ -447,6 +509,9 @@ impl HapticsEngine {
             tick_index: 0,
             crash_detector: CrashDetector::default(),
             pending_crash: None,
+            pending_peaks: PendingPeaks::default(),
+            prev_packet_susp_m: None,
+            prev_packet_ts_ms: None,
             crash_envelope: CrashEnvelope::default(),
             crash_trigger_count: 0,
             prev_gear: None,
@@ -473,6 +538,9 @@ impl HapticsEngine {
         self.tick_index = 0;
         self.crash_detector.reset();
         self.pending_crash = None;
+        self.pending_peaks.reset();
+        self.prev_packet_susp_m = None;
+        self.prev_packet_ts_ms = None;
         self.crash_envelope.reset();
         self.prev_gear = None;
         self.shift_pulse_left = 0;
@@ -500,23 +568,75 @@ impl HapticsEngine {
         self.tick(telemetry)
     }
 
-    /// Feeds one telemetry packet into the crash detector. Call for every valid
-    /// UDP frame (FH6 sends at ~60 Hz while output ticks are 30 Hz by default).
-    /// Crash triggers during the spawn blackout after IsRaceOn 0 -> 1 are ignored,
-    /// while detector history is still updated so no stale delta accumulates.
+    /// Feeds one telemetry packet into the crash detector and latches short
+    /// slip/rumble/impact/trigger peaks for the next output tick. Call for every
+    /// valid UDP frame (FH6 sends at ~60 Hz while output ticks are 30 Hz by default).
+    /// Crash triggers and suspension impacts during the spawn blackout after
+    /// IsRaceOn 0 -> 1 are ignored, while detector/suspension history is still
+    /// updated so no stale delta accumulates.
     pub fn observe_packet(&mut self, telemetry: &Telemetry) {
         if !telemetry.is_race_on {
             self.crash_detector.reset();
             self.pending_crash = None;
+            self.pending_peaks.reset();
+            self.prev_packet_susp_m = None;
+            self.prev_packet_ts_ms = None;
             return;
         }
+
+        // `race_was_on == false` means the first race tick has not run yet:
+        // that is the start of the same spawn blackout window.
+        let blackout = !self.race_was_on || self.impact_ignore_ticks_left > 0;
 
         let Some(observation) = self.crash_detector.observe(telemetry) else {
             return;
         };
-        // `race_was_on == false` means the first game tick has not run yet:
-        // that is the start of the same spawn blackout window.
-        let blackout = !self.race_was_on || self.impact_ignore_ticks_left > 0;
+
+        // Latch per-packet peaks for the next output tick.
+        let mut packet = packet_peaks(&self.params, telemetry);
+        packet.has_samples = true;
+        let susp = sanitize_susp_m(telemetry.suspension_travel_m);
+        if let (Some(prev), Some(now), Some(prev_ts)) =
+            (self.prev_packet_susp_m, susp, self.prev_packet_ts_ms)
+        {
+            let dt_ms = telemetry.timestamp_ms.wrapping_sub(prev_ts);
+            let scale = if telemetry.timestamp_ms == 0 && prev_ts == 0 {
+                // Tests/offline frames without timestamps: raw per-frame delta.
+                Some(1.0)
+            } else if (1..=200).contains(&dt_ms) {
+                // Normalize the suspension speed (delta / dt) to the 60 Hz reference.
+                Some((1000.0 / 60.0) / dt_ms as f32)
+            } else {
+                // Same timestamp or a pause/teleport gap: ignore the delta.
+                None
+            };
+            if let Some(scale) = scale {
+                for wheel in 0..4 {
+                    let delta = (now[wheel] - prev[wheel]).abs() * scale;
+                    let side = if wheel == WHEEL_FL || wheel == WHEEL_RL {
+                        0
+                    } else {
+                        1
+                    };
+                    packet.impact[side] = packet.impact[side].max(delta);
+                }
+            }
+        }
+        self.prev_packet_susp_m = susp;
+        self.prev_packet_ts_ms = Some(telemetry.timestamp_ms);
+        if blackout {
+            packet.impact = [0.0; 2];
+        }
+        let target = &mut self.pending_peaks;
+        target.has_samples = true;
+        for side in 0..2 {
+            target.rumble[side] = target.rumble[side].max(packet.rumble[side]);
+            target.impact[side] = target.impact[side].max(packet.impact[side]);
+            target.grip_slip_own[side] = target.grip_slip_own[side].max(packet.grip_slip_own[side]);
+        }
+        target.lt_raw = target.lt_raw.max(packet.lt_raw);
+        target.rt_raw = target.rt_raw.max(packet.rt_raw);
+
         if blackout {
             return;
         }
@@ -561,12 +681,27 @@ impl HapticsEngine {
             self.impact_ignore_ticks_left -= 1;
         }
 
-        let raw = self.raw_intensity(telemetry, ignore_impact);
+        let pending = std::mem::take(&mut self.pending_peaks);
+        let from_pending = pending.has_samples;
+        let raw = self.raw_intensity(telemetry, ignore_impact, &pending, from_pending);
         self.tick_index = self.tick_index.wrapping_add(1);
         self.update_shift_pulse(telemetry);
         let top_speed_level = self.top_speed_level(telemetry);
         let shift_level = self.take_shift_pulse_level();
         let p = &self.params;
+
+        // Tuning coefficients are defined per 30 Hz reference tick; scale them
+        // to the actual output rate so 30 Hz and 60 Hz behave the same.
+        let dt_s = (1.0 / p.send_rate_hz.max(1.0)).clamp(0.0, 0.2);
+        let factor = (dt_s * 30.0).max(0.0);
+        let grip_attack = effective_alpha(p.grip_attack, factor);
+        let grip_release = effective_alpha(p.grip_release, factor);
+        let lt_attack = effective_alpha(p.lt_attack, factor);
+        let lt_release = effective_alpha(p.lt_release, factor);
+        let rt_attack = effective_alpha(p.rt_attack, factor);
+        let rt_release = effective_alpha(p.rt_release, factor);
+        let lt_slew = effective_slew(p.lt_slew_up, factor);
+        let rt_slew = effective_slew(p.rt_slew_up, factor);
 
         // --- Crash envelope: trigger tick holds the peak, then hold ticks, then decay.
         if let Some([left, right]) = self.pending_crash.take() {
@@ -612,8 +747,8 @@ impl HapticsEngine {
             let value = smooth_channel(
                 self.smoothed[ch],
                 normal_target,
-                p.grip_attack,
-                p.grip_release,
+                grip_attack,
+                grip_release,
                 grip_min_active,
                 None,
             );
@@ -633,19 +768,23 @@ impl HapticsEngine {
             0.0
         };
         let mut lt_target = shape(raw_lt, p.lt_gamma, p.lt_max, lt_min);
-        if lt_target > 0.0 && p.lt_abs_pulse_hz > 1e-6 {
-            let time_s = self.tick_index as f32 / p.send_rate_hz.max(1.0);
-            let wave = 0.5 + 0.5 * (time_s * std::f32::consts::TAU * p.lt_abs_pulse_hz).sin();
-            // Soft pulse: 65%..100% of the steady LT output, never a full mute.
-            lt_target *= 0.65 + 0.35 * wave;
+        if lt_target > 0.0 {
+            lt_target *= pulse_factor(
+                self.tick_index,
+                p.send_rate_hz,
+                p.lt_abs_pulse_hz,
+                p.lt_abs_pulse_depth,
+                p.lt_abs_pulse_shape,
+                p.lt_abs_pulse_duty,
+            );
         }
         let value = smooth_channel(
             self.smoothed[CH_LEFT_TRIGGER],
             lt_target,
-            p.lt_attack,
-            p.lt_release,
+            lt_attack,
+            lt_release,
             lt_min,
-            Some(p.lt_slew_up),
+            lt_slew,
         );
         self.smoothed[CH_LEFT_TRIGGER] = value;
         self.output[CH_LEFT_TRIGGER] = value.round().clamp(0.0, p.lt_max).min(255.0) as u8;
@@ -671,43 +810,59 @@ impl HapticsEngine {
         };
         let rt_target = wheelspin_rt
             .max(redline_rt)
-            .max(shift_level)
             .max(top_rt)
             .clamp(0.0, p.rt_max);
         let value = smooth_channel(
             self.smoothed[CH_RIGHT_TRIGGER],
             rt_target,
-            p.rt_attack,
-            p.rt_release,
+            rt_attack,
+            rt_release,
             rt_min,
-            Some(p.rt_slew_up),
+            rt_slew,
         );
         self.smoothed[CH_RIGHT_TRIGGER] = value;
-        self.output[CH_RIGHT_TRIGGER] = value.round().clamp(0.0, p.rt_max).min(255.0) as u8;
+        let normal_rt = value.round().clamp(0.0, p.rt_max).min(255.0) as u8;
+        // The shift kick is an overlay after smoothing/rt_max, like crash on L/R:
+        // it never pollutes `smoothed[RT]` and may exceed `rt_max` (up to 255).
+        let shift_rt = if p.shift_pulse_enabled {
+            shift_level.round().clamp(0.0, 255.0) as u8
+        } else {
+            0
+        };
+        self.output[CH_RIGHT_TRIGGER] = normal_rt.max(shift_rt);
 
         self.output
     }
 
     /// Detects an upshift under throttle and arms the one-shot RT pulse.
-    /// The first tick after reset/spawn only records the gear.
+    /// Only forward gears 1..=10 participate: gear 0 (reverse) clears history,
+    /// while 11+ (neutral / shift in progress) is ignored without touching it.
+    /// The first forward gear after reset/spawn only records the gear.
     fn update_shift_pulse(&mut self, t: &Telemetry) {
         let p = &self.params;
         let throttle = sanitize01(t.throttle);
         let speed_ok = finite(t.speed_ms) > MIN_SLIP_SPEED_MPS;
-        let previous = self.prev_gear.replace(t.gear);
         let mut now = 0.0;
-        if let Some(prev) = previous {
-            if p.shift_pulse_enabled
-                && p.shift_pulse_ticks > 0
-                && p.shift_pulse_strength > 0.0
-                && t.gear > prev
-                && prev >= 1
-                && throttle > p.throttle_deadzone
-                && speed_ok
-            {
-                self.shift_pulse_left = p.shift_pulse_ticks;
-                now = p.shift_pulse_strength.min(p.rt_max);
-                self.shift_pulse_left = self.shift_pulse_left.saturating_sub(1);
+        match forward_gear(t.gear) {
+            Some(g) => {
+                if let Some(prev) = self.prev_gear.replace(g) {
+                    if p.shift_pulse_enabled
+                        && p.shift_pulse_ticks > 0
+                        && p.shift_pulse_strength > 0.0
+                        && g > prev
+                        && throttle > p.throttle_deadzone
+                        && speed_ok
+                    {
+                        self.shift_pulse_left = p.shift_pulse_ticks;
+                        now = p.shift_pulse_strength.clamp(0.0, 255.0);
+                        self.shift_pulse_left = self.shift_pulse_left.saturating_sub(1);
+                    }
+                }
+            }
+            None => {
+                if t.gear == 0 {
+                    self.prev_gear = None;
+                }
             }
         }
         self.shift_pulse_now = now;
@@ -723,10 +878,7 @@ impl HapticsEngine {
             return 0.0;
         }
         self.shift_pulse_left -= 1;
-        self.params
-            .shift_pulse_strength
-            .min(self.params.rt_max)
-            .max(0.0)
+        self.params.shift_pulse_strength.clamp(0.0, 255.0)
     }
 
     /// Top-speed wall: smoothstep from `top_speed_start_kmh` to `top_speed_full_kmh`
@@ -760,7 +912,7 @@ impl HapticsEngine {
         }
         let mut level = signal * p.top_speed_gain;
 
-        if p.top_speed_limiter_boost && t.gear >= 1 {
+        if p.top_speed_limiter_boost && forward_gear(t.gear).is_some() {
             let throttle = sanitize01(t.throttle);
             let ratio = t.rpm_ratio();
             if throttle > LIMITER_MIN_THROTTLE
@@ -831,7 +983,7 @@ impl HapticsEngine {
     /// invalid EngineMaxRpm (<= 500) yield strict zero. Never touches L/R/LT.
     fn redline_rt_target(&self, t: &Telemetry) -> f32 {
         let p = &self.params;
-        if !p.rpm_enabled || p.rpm_rt_max <= 0.0 || t.gear == 0 {
+        if !p.rpm_enabled || p.rpm_rt_max <= 0.0 || forward_gear(t.gear).is_none() {
             return 0.0;
         }
         if finite(t.speed_ms) <= MIN_SLIP_SPEED_MPS {
@@ -852,35 +1004,47 @@ impl HapticsEngine {
         }
 
         let mut out = ramp * p.rpm_rt_max;
-        if p.rpm_pulse_hz > 1e-6 {
-            let time_s = self.tick_index as f32 / p.send_rate_hz.max(1.0);
-            let wave = 0.5 + 0.5 * (time_s * std::f32::consts::TAU * p.rpm_pulse_hz).sin();
-            // Soft pulse: 65%..100% of the steady redline output, never a full mute.
-            out *= 0.65 + 0.35 * wave;
-        }
+        out *= pulse_factor(
+            self.tick_index,
+            p.send_rate_hz,
+            p.rpm_pulse_hz,
+            p.rpm_pulse_depth,
+            p.rpm_pulse_shape,
+            p.rpm_pulse_duty,
+        );
         out.clamp(0.0, p.rpm_rt_max)
     }
 
-    fn raw_intensity(&mut self, t: &Telemetry, ignore_impact: bool) -> [f32; CHANNELS] {
+    fn raw_intensity(
+        &mut self,
+        t: &Telemetry,
+        ignore_impact: bool,
+        pending: &PendingPeaks,
+        from_pending: bool,
+    ) -> [f32; CHANNELS] {
         let mut raw = [0.0f32; CHANNELS];
         let p = &self.params;
-        let speed = finite(t.speed_ms).max(0.0);
-        // Slip-based effects need real forward motion; at standstill / 1 km/h they are muted.
-        let speed_ok = speed > MIN_SLIP_SPEED_MPS;
-        // Sticky FH6 SurfaceRumble at 0.120 is muted at standstill and fades in
-        // rumble_min_speed .. +6 m/s (default 2.0 .. 8.0 m/s = 7.2 .. 28.8 km/h).
-        let rumble_speed_gate = smoothstep(
-            p.rumble_min_speed_mps,
-            p.rumble_min_speed_mps + GRIP_RUMBLE_SPEED_SPAN_MPS,
-            speed,
-        );
+        // Direct `tick()` calls without `observe_packet` compute fresh per-frame
+        // values; production ticks use the peaks latched since the previous tick.
+        let fresh;
+        let peaks = if from_pending {
+            pending
+        } else {
+            fresh = packet_peaks(p, t);
+            &fresh
+        };
 
         // --- Grips: SurfaceRumble + suspension impacts + drift slip, independently per side.
         let current_susp = sanitize_susp_m(t.suspension_travel_m);
         let mut impact = [0.0f32; 2];
 
         if !ignore_impact && p.impact_enabled {
-            if let (Some(prev), Some(now)) = (self.prev_susp_m, current_susp) {
+            if from_pending {
+                for side in 0..2 {
+                    // Normalized so 1.0 == impact_full_m.
+                    impact[side] = (peaks.impact[side] / p.impact_full_m.max(1e-6)).max(0.0);
+                }
+            } else if let (Some(prev), Some(now)) = (self.prev_susp_m, current_susp) {
                 for wheel in 0..4 {
                     let delta = (now[wheel] - prev[wheel]).abs();
                     let side = if wheel == WHEEL_FL || wheel == WHEEL_RL {
@@ -889,7 +1053,7 @@ impl HapticsEngine {
                         1
                     };
                     // Normalized so 1.0 == impact_full_m.
-                    impact[side] = impact[side].max(delta / p.impact_full_m);
+                    impact[side] = impact[side].max(delta / p.impact_full_m.max(1e-6));
                 }
             }
         }
@@ -898,30 +1062,15 @@ impl HapticsEngine {
         // A corrupt frame clears history, so the next good frame cannot create a fake jolt.
         self.prev_susp_m = current_susp;
 
-        let sides = [(WHEEL_FL, WHEEL_RL), (WHEEL_FR, WHEEL_RR)];
-        let slip_span = (p.grip_slip_full - p.grip_slip_deadzone).max(0.05);
-        let mut slip_own = [0.0f32; 2];
-        if speed_ok && p.drift_enabled {
-            for (side, (a, b)) in sides.into_iter().enumerate() {
-                let slip = sanitize_abs(t.tire_slip_ratio[a])
-                    .max(sanitize_abs(t.tire_slip_ratio[b]))
-                    .max(sanitize_abs(t.tire_combined_slip[a]))
-                    .max(sanitize_abs(t.tire_combined_slip[b]));
-                slip_own[side] = ((slip - p.grip_slip_deadzone) / slip_span).clamp(0.0, 1.0);
-            }
-        }
+        let slip_own = peaks.grip_slip_own;
         let slip_common = slip_own[0].max(slip_own[1]);
         let drift_balance = p.drift_side_balance.clamp(0.0, 1.0);
 
-        for (side, (a, b)) in sides.into_iter().enumerate() {
-            let rumble = sanitize01(t.surface_rumble[a])
-                .max(sanitize01(t.surface_rumble[b]))
-                .max(sanitize01(t.wheel_on_rumble_strip[a]))
-                .max(sanitize01(t.wheel_on_rumble_strip[b]));
+        for side in 0..2 {
             // Raw FH6 SurfaceRumble gated at grip_deadzone, then a gentle concave curve
             // and the speed gate (sticky 0.120 at standstill must be silent).
-            let rumble_signal = if p.rumble_enabled && rumble > p.grip_deadzone {
-                rumble.powf(GRIP_RUMBLE_CURVE) * rumble_speed_gate
+            let rumble_signal = if p.rumble_enabled {
+                peaks.rumble[side]
             } else {
                 0.0
             };
@@ -935,7 +1084,7 @@ impl HapticsEngine {
 
             // Drift/slip signal blended between this side and the common (both sides)
             // signal: balance 0 = symmetric, balance 1 = strictly per side.
-            let slip_signal = if speed_ok && p.drift_enabled {
+            let slip_signal = if p.drift_enabled {
                 drift_balance * slip_own[side] + (1.0 - drift_balance) * slip_common
             } else {
                 0.0
@@ -948,50 +1097,157 @@ impl HapticsEngine {
                 .clamp(0.0, 1.0);
         }
 
-        // Triggers use braking/traction slip only while the car is actually moving.
-        if !speed_ok {
-            return raw;
-        }
-
-        // --- LT: brake gate AND braking slip. Positive rear wheelspin is ignored.
-        let brake = sanitize01(t.brake);
-        let brake_gate = pedal_gate(brake, p.brake_deadzone);
-        if brake_gate > 0.0 {
-            let mut lockup = 0.0f32;
-            for wheel in 0..4 {
-                // TireSlipRatio is negative when the wheel is slower than the car.
-                lockup = lockup.max((-sanitize_slip(t.tire_slip_ratio[wheel])).max(0.0));
-            }
-            // ABS / cornering load shows up as combined slip on the front axle.
-            let front_combined = sanitize_abs(t.tire_combined_slip[WHEEL_FL])
-                .max(sanitize_abs(t.tire_combined_slip[WHEEL_FR]));
-            let brake_slip = lockup.max(front_combined);
-            let slip_response = smoothstep(p.slip_deadzone, p.lt_slip_full, brake_slip);
-            raw[CH_LEFT_TRIGGER] = brake_gate * slip_response;
-        }
-
-        // --- RT: throttle gate AND traction slip on driven wheels (all wheels if unknown).
-        let throttle = sanitize01(t.throttle);
-        let throttle_gate = pedal_gate(throttle, p.throttle_deadzone);
-        if throttle_gate > 0.0 {
-            let driven: &[usize] = match t.drivetrain {
-                0 => &[WHEEL_FL, WHEEL_FR],                     // FWD
-                1 => &[WHEEL_RL, WHEEL_RR],                     // RWD
-                _ => &[WHEEL_FL, WHEEL_FR, WHEEL_RL, WHEEL_RR], // AWD / unknown
-            };
-            let mut traction_slip = 0.0f32;
-            for &wheel in driven {
-                // Only positive slip ratio is wheelspin; negative values are lockup.
-                let wheelspin = sanitize_slip(t.tire_slip_ratio[wheel]).max(0.0);
-                let combined = sanitize_abs(t.tire_combined_slip[wheel]);
-                traction_slip = traction_slip.max(wheelspin).max(combined);
-            }
-            let slip_response = smoothstep(p.slip_deadzone, p.rt_slip_full, traction_slip);
-            raw[CH_RIGHT_TRIGGER] = throttle_gate * slip_response;
-        }
+        // Triggers use braking/traction slip only while the car is actually moving
+        // (speed gate already applied per packet in `packet_peaks`).
+        raw[CH_LEFT_TRIGGER] = peaks.lt_raw;
+        raw[CH_RIGHT_TRIGGER] = peaks.rt_raw;
 
         raw
     }
+}
+
+/// Forward gears 1..=10 are the only gears used by redline/shift logic.
+/// Gear 0 is reverse, while 11+ is neutral / a shift in progress in FH6.
+fn forward_gear(gear: u8) -> Option<u8> {
+    (1..=10).contains(&gear).then_some(gear)
+}
+
+/// Scales a 30 Hz-reference attack/release coefficient to the actual tick duration.
+fn effective_alpha(a: f32, factor: f32) -> f32 {
+    if a <= 0.0 {
+        0.0
+    } else if a >= 1.0 {
+        1.0
+    } else if factor == 1.0 {
+        a
+    } else {
+        (1.0 - (1.0 - a).powf(factor)).clamp(0.0, 1.0)
+    }
+}
+
+/// Scales a 30 Hz-reference per-tick slew limit; >= 254.99 means unlimited.
+fn effective_slew(limit: f32, factor: f32) -> Option<f32> {
+    if limit >= 254.99 {
+        None
+    } else {
+        Some(limit * factor)
+    }
+}
+
+/// Pulse ("jackhammer") modulation factor for ABS on LT and redline on RT.
+/// `depth`: 0.0 = steady, 0.35 = legacy 65..100%, 1.0 = full 0..100% swing.
+/// `shape`: Sine uses the power wave `0.5 + 0.5*sin(...)`; Square turns the
+/// motor fully on for `duty` of each period and fully off for the rest.
+/// The first tick (tick_index == 1) always starts at the peak.
+fn pulse_factor(
+    tick_index: u64,
+    send_rate_hz: f32,
+    hz: f32,
+    depth: f32,
+    shape: PulseShape,
+    duty: f32,
+) -> f32 {
+    if hz <= 1e-6 || depth <= 1e-6 {
+        return 1.0;
+    }
+    let depth = depth.clamp(0.0, 1.0);
+    let wave = match shape {
+        PulseShape::Sine => {
+            let time_s = tick_index as f32 / send_rate_hz.max(1.0);
+            0.5 + 0.5 * (time_s * std::f32::consts::TAU * hz).sin()
+        }
+        PulseShape::Square => {
+            let phase =
+                (tick_index.saturating_sub(1) as f32 / send_rate_hz.max(1.0) * hz).rem_euclid(1.0);
+            if phase < duty.clamp(0.10, 0.90) - 1e-5 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    };
+    ((1.0 - depth) + depth * wave).clamp(0.0, 1.0)
+}
+
+/// Extracts the raw per-packet inputs of one telemetry frame (suspension impact
+/// is added separately because it needs the previous packet sample/timestamp).
+fn packet_peaks(p: &HapticParams, t: &Telemetry) -> PendingPeaks {
+    let mut peaks = PendingPeaks::default();
+    let speed = finite(t.speed_ms).max(0.0);
+    // Slip-based effects need real forward motion; at standstill / 1 km/h they are muted.
+    let speed_ok = speed > MIN_SLIP_SPEED_MPS;
+    // Sticky FH6 SurfaceRumble at 0.120 is muted at standstill and fades in
+    // rumble_min_speed .. +6 m/s (default 2.0 .. 8.0 m/s = 7.2 .. 28.8 km/h).
+    let rumble_speed_gate = smoothstep(
+        p.rumble_min_speed_mps,
+        p.rumble_min_speed_mps + GRIP_RUMBLE_SPEED_SPAN_MPS,
+        speed,
+    );
+
+    let sides = [(WHEEL_FL, WHEEL_RL), (WHEEL_FR, WHEEL_RR)];
+    let slip_span = (p.grip_slip_full - p.grip_slip_deadzone).max(0.05);
+    for (side, (a, b)) in sides.into_iter().enumerate() {
+        let rumble = sanitize01(t.surface_rumble[a])
+            .max(sanitize01(t.surface_rumble[b]))
+            .max(sanitize01(t.wheel_on_rumble_strip[a]))
+            .max(sanitize01(t.wheel_on_rumble_strip[b]));
+        peaks.rumble[side] = if p.rumble_enabled && rumble > p.grip_deadzone {
+            rumble.powf(GRIP_RUMBLE_CURVE) * rumble_speed_gate
+        } else {
+            0.0
+        };
+
+        if speed_ok && p.drift_enabled {
+            let slip = sanitize_abs(t.tire_slip_ratio[a])
+                .max(sanitize_abs(t.tire_slip_ratio[b]))
+                .max(sanitize_abs(t.tire_combined_slip[a]))
+                .max(sanitize_abs(t.tire_combined_slip[b]));
+            peaks.grip_slip_own[side] = ((slip - p.grip_slip_deadzone) / slip_span).clamp(0.0, 1.0);
+        }
+    }
+
+    if !speed_ok {
+        return peaks;
+    }
+
+    // LT: brake gate AND braking slip. Positive rear wheelspin is ignored.
+    let brake = sanitize01(t.brake);
+    let brake_gate = pedal_gate(brake, p.brake_deadzone);
+    if brake_gate > 0.0 {
+        let mut lockup = 0.0f32;
+        for &slip in &t.tire_slip_ratio {
+            // TireSlipRatio is negative when the wheel is slower than the car.
+            lockup = lockup.max((-sanitize_slip(slip)).max(0.0));
+        }
+        // ABS / cornering load shows up as combined slip on the front axle.
+        let front_combined = sanitize_abs(t.tire_combined_slip[WHEEL_FL])
+            .max(sanitize_abs(t.tire_combined_slip[WHEEL_FR]));
+        let brake_slip = lockup.max(front_combined);
+        let slip_response = smoothstep(p.slip_deadzone, p.lt_slip_full, brake_slip);
+        peaks.lt_raw = brake_gate * slip_response;
+    }
+
+    // RT: throttle gate AND traction slip on driven wheels (all wheels if unknown).
+    let throttle = sanitize01(t.throttle);
+    let throttle_gate = pedal_gate(throttle, p.throttle_deadzone);
+    if throttle_gate > 0.0 {
+        let driven: &[usize] = match t.drivetrain {
+            0 => &[WHEEL_FL, WHEEL_FR],                     // FWD
+            1 => &[WHEEL_RL, WHEEL_RR],                     // RWD
+            _ => &[WHEEL_FL, WHEEL_FR, WHEEL_RL, WHEEL_RR], // AWD / unknown
+        };
+        let mut traction_slip = 0.0f32;
+        for &wheel in driven {
+            // Only positive slip ratio is wheelspin; negative values are lockup.
+            let wheelspin = sanitize_slip(t.tire_slip_ratio[wheel]).max(0.0);
+            let combined = sanitize_abs(t.tire_combined_slip[wheel]);
+            traction_slip = traction_slip.max(wheelspin).max(combined);
+        }
+        let slip_response = smoothstep(p.slip_deadzone, p.rt_slip_full, traction_slip);
+        peaks.rt_raw = throttle_gate * slip_response;
+    }
+
+    peaks
 }
 
 /// Asymmetric EMA smoother with a minimum-active floor.
@@ -1110,10 +1366,31 @@ mod tests {
     /// they test formulas rather than the current Default preset tuning.
     fn baseline_config() -> Config {
         let mut c = Config::default();
+        // Pin the pre-review formula baseline explicitly so engine math tests do
+        // not depend on the current Default preset values.
+        c.lt_slip_full = 6.0;
+        c.rt_slip_full = 12.0;
+        c.lt_gamma = 1.3;
+        c.rt_gamma = 1.3;
+        c.rt_max = 80;
+        c.rt_min_active = 8;
+        c.rpm_start_ratio = 0.86;
+        c.rpm_full_ratio = 0.95;
+        c.rpm_rt_max = 55;
+        c.rpm_pulse_hz = 0.0;
+        c.rpm_pulse_depth = 0.35;
+        c.rpm_pulse_shape = "sine".to_string();
+        c.rpm_pulse_duty = 0.50;
+        c.shift_pulse_enabled = false;
+        c.shift_pulse_strength = 45;
+        c.shift_pulse_ms = 65;
         c.lt_attack = 1.0;
         c.lt_release = 1.0;
         c.lt_slew_up = 255.0;
         c.lt_abs_pulse_hz = 0.0;
+        c.lt_abs_pulse_depth = 0.35;
+        c.lt_abs_pulse_shape = "sine".to_string();
+        c.lt_abs_pulse_duty = 0.50;
         c.rt_attack = 1.0;
         c.rt_release = 1.0;
         c.rt_slew_up = 255.0;
@@ -2082,6 +2359,11 @@ mod tests {
                 t.gear = 0;
                 t
             }),
+            ("neutral/shift gear 11", {
+                let mut t = redline_straight();
+                t.gear = 11;
+                t
+            }),
             ("throttle released", {
                 let mut t = redline_straight();
                 t.throttle = 0.0;
@@ -2575,6 +2857,143 @@ mod tests {
         assert_eq!(e.update(&shift_frame(2, 0.95))[CH_RIGHT_TRIGGER], 0);
     }
 
+    #[test]
+    fn shift_pulse_strength_is_independent_of_rt_max() {
+        let mut e = engine_with(|c| {
+            c.rt_max = 60;
+            c.rt_min_active = 8;
+            c.rt_attack = 1.0;
+            c.rt_release = 0.2;
+            c.rt_slew_up = 255.0;
+            c.shift_pulse_enabled = true;
+            c.shift_pulse_strength = 220;
+            c.shift_pulse_ms = 65; // 30 Hz: ceil(1.95) = 2 ticks
+            c.rpm_enabled = false;
+        });
+        // Full rear wheelspin: normal RT mix is capped by rt_max = 60.
+        let mut frame = wheelspin();
+        frame.gear = 1;
+        assert_eq!(e.update(&frame)[CH_RIGHT_TRIGGER], 60);
+        frame.gear = 2; // upshift under throttle: overlay is 220, above rt_max
+        assert_eq!(e.update(&frame)[CH_RIGHT_TRIGGER], 220);
+        assert_eq!(e.update(&frame)[CH_RIGHT_TRIGGER], 220);
+        // The overlay never entered smoothed[RT], so normal RT resumes at once.
+        let after = e.update(&frame)[CH_RIGHT_TRIGGER];
+        assert_eq!(after, 60, "RT must return to the normal <= rt_max mix");
+        assert!(after <= 60);
+    }
+
+    #[test]
+    fn pulse_factor_covers_sine_legacy_square_duty_and_zero_depth() {
+        // depth=0.35, Sine is exactly the legacy 65%..100% range.
+        let mut min_f = f32::INFINITY;
+        let mut max_f = 0.0f32;
+        for tick in 1..=64u64 {
+            let f = pulse_factor(tick, 30.0, 8.0, 0.35, PulseShape::Sine, 0.5);
+            let time_s = tick as f32 / 30.0;
+            let wave = 0.5 + 0.5 * (time_s * std::f32::consts::TAU * 8.0).sin();
+            let legacy = 0.65 + 0.35 * wave;
+            assert!((f - legacy).abs() < 1e-5, "tick {tick}: {f} vs {legacy}");
+            min_f = min_f.min(f);
+            max_f = max_f.max(f);
+        }
+        assert!((min_f - 0.65).abs() < 1e-3, "sine depth 0.35 min={min_f}");
+        assert!((max_f - 1.0).abs() < 1e-3, "sine depth 0.35 max={max_f}");
+
+        // Square, depth=1.0, 7.5 Hz at 30 Hz: duty 0.50 -> [1,1,0,0] per period.
+        let seq50: Vec<f32> = (1..=8u64)
+            .map(|tick| pulse_factor(tick, 30.0, 7.5, 1.0, PulseShape::Square, 0.50))
+            .collect();
+        assert_eq!(seq50, vec![1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
+        // duty 0.25 -> [1,0,0,0].
+        let seq25: Vec<f32> = (1..=8u64)
+            .map(|tick| pulse_factor(tick, 30.0, 7.5, 1.0, PulseShape::Square, 0.25))
+            .collect();
+        assert_eq!(seq25, vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        // Partial depth on square: 0.5 -> 1.0 on, 0.5 off.
+        assert_eq!(
+            pulse_factor(3, 30.0, 7.5, 0.5, PulseShape::Square, 0.50),
+            0.5
+        );
+
+        // depth=0.0 or hz=0.0 gives steady maximum for both shapes.
+        for shape in [PulseShape::Sine, PulseShape::Square] {
+            for tick in 1..=8u64 {
+                assert_eq!(pulse_factor(tick, 30.0, 7.5, 0.0, shape, 0.5), 1.0);
+                assert_eq!(pulse_factor(tick, 30.0, 0.0, 1.0, shape, 0.5), 1.0);
+            }
+        }
+
+        // depth=1.0, Sine reaches 0 at the trough (phase 0.75 of the period).
+        let min_sine = (1..=32u64)
+            .map(|tick| pulse_factor(tick, 30.0, 7.5, 1.0, PulseShape::Sine, 0.5))
+            .fold(1.0f32, f32::min);
+        assert!(
+            min_sine < 1e-5,
+            "full-depth sine must reach 0, got {min_sine}"
+        );
+        let max_sine = (1..=32u64)
+            .map(|tick| pulse_factor(tick, 30.0, 7.5, 1.0, PulseShape::Sine, 0.5))
+            .fold(0.0f32, f32::max);
+        assert!(
+            (max_sine - 1.0).abs() < 1e-4,
+            "full-depth sine max={max_sine}"
+        );
+
+        // from_config / as_str are normalized like Config::sanitized.
+        assert_eq!(PulseShape::from_config(" SQUARE ").as_str(), "square");
+        assert_eq!(PulseShape::from_config("sine").as_str(), "sine");
+        assert_eq!(PulseShape::from_config("triangle").as_str(), "sine");
+    }
+
+    #[test]
+    fn pulse_shapes_shape_lt_abs_and_rt_redline_outputs() {
+        let hard = braking_full_slip(); // LT target = 95 with baseline config
+        let lt_seq = |depth: f32, shape: &str, duty: f32| -> Vec<u8> {
+            let mut e = engine_with(|c| {
+                c.lt_abs_pulse_hz = 7.5;
+                c.lt_abs_pulse_depth = depth;
+                c.lt_abs_pulse_shape = shape.to_string();
+                c.lt_abs_pulse_duty = duty;
+                c.lt_attack = 1.0;
+                c.lt_release = 1.0;
+                c.lt_slew_up = 255.0;
+            });
+            (0..4).map(|_| e.update(&hard)[CH_LEFT_TRIGGER]).collect()
+        };
+        // depth=1.0, Square: full-on/full-off jackhammer, 7.5 Hz = 4 ticks at 30 Hz.
+        assert_eq!(lt_seq(1.0, "square", 0.50), vec![95, 95, 0, 0]);
+        assert_eq!(lt_seq(1.0, "square", 0.25), vec![95, 0, 0, 0]);
+        // depth=0.0: steady maximum, no modulation.
+        assert_eq!(lt_seq(0.0, "square", 0.50), vec![95, 95, 95, 95]);
+        assert_eq!(lt_seq(0.0, "sine", 0.50), vec![95, 95, 95, 95]);
+        // depth=1.0, Sine: 95 -> ~48 -> 0 -> ~48 over one period; reaches 0.
+        let sine = lt_seq(1.0, "sine", 0.50);
+        assert_eq!(sine[0], 95);
+        assert_eq!(sine[2], 0, "full-depth sine must reach 0: {sine:?}");
+        assert!((46..=49).contains(&sine[1]), "sine tick 2: {sine:?}");
+        assert!((46..=49).contains(&sine[3]), "sine tick 4: {sine:?}");
+
+        // Same jackhammer for the RT redline pulse (7.5 Hz, 30 Hz).
+        let mut e = engine_with(|c| {
+            c.rpm_pulse_hz = 7.5;
+            c.rpm_pulse_depth = 1.0;
+            c.rpm_pulse_shape = "square".to_string();
+            c.rpm_pulse_duty = 0.50;
+            c.rpm_start_ratio = 0.86;
+            c.rpm_full_ratio = 0.95;
+            c.rpm_rt_max = 55;
+            c.rt_attack = 1.0;
+            c.rt_release = 1.0;
+            c.rt_slew_up = 255.0;
+            c.rt_min_active = 0;
+        });
+        let mut red = redline_straight();
+        red.current_engine_rpm = 9_600.0; // ratio 0.96 -> full 55
+        let rt: Vec<u8> = (0..4).map(|_| e.update(&red)[CH_RIGHT_TRIGGER]).collect();
+        assert_eq!(rt, vec![55, 55, 0, 0]);
+    }
+
     fn top_speed_frame(kmh: f32, throttle: f32, gear: u8, rpm_ratio: f32) -> Telemetry {
         let mut t = coast_no_slip();
         t.speed_ms = kmh / 3.6;
@@ -2699,6 +3118,14 @@ mod tests {
         let level = settle(&mut low_rpm, top_speed_frame(340.0, 0.95, 3, 0.55));
         assert!((20..=22).contains(&level), "low rpm={level}");
 
+        // Gear 11 (neutral / shift in progress) is not a forward gear: no boost.
+        let mut neutral = make(true);
+        let level = settle(&mut neutral, top_speed_frame(340.0, 0.95, 11, 0.90));
+        assert!(
+            (20..=22).contains(&level),
+            "gear 11 must not boost: {level}"
+        );
+
         // Speed still climbing (+0.5 km/h per tick = +6 km/h over the 0.4 s window):
         // no boost; at 345 km/h plain top-speed gain is ~22.5, boosted would be ~36.
         let mut climbing = make(true);
@@ -2801,19 +3228,43 @@ mod tests {
     #[test]
     fn default_preset_softens_abs_on_lt_keeps_rt_instant_and_quiets_rumble() {
         let cfg = Config::default();
-        assert_eq!(cfg.grip_rumble_gain, 0.25);
+        // Default / «Основной» preset with the new RT tuning and pulse shaping.
+        assert_eq!(cfg.lt_attack, 1.0);
+        assert_eq!(cfg.lt_release, 0.8);
+        assert_eq!(cfg.lt_slew_up, 255.0);
+        assert_eq!(cfg.lt_abs_pulse_hz, 7.5);
+        assert_eq!(cfg.lt_abs_pulse_depth, 0.35);
+        assert_eq!(cfg.lt_abs_pulse_shape, "sine");
+        assert_eq!(cfg.lt_abs_pulse_duty, 0.50);
+        assert_eq!(cfg.lt_gamma, 1.0);
+        assert_eq!(cfg.rt_max, 140);
+        assert_eq!(cfg.rt_min_active, 16);
+        assert_eq!(cfg.rt_gamma, 1.6);
+        assert_eq!(cfg.rt_attack, 1.0);
+        assert_eq!(cfg.rt_release, 0.8);
+        assert_eq!(cfg.rt_slew_up, 255.0);
+        assert_eq!(cfg.lt_slip_full, 4.0);
+        assert_eq!(cfg.rt_slip_full, 18.0);
+        assert!(cfg.rpm_enabled);
+        assert_eq!(cfg.rpm_start_ratio, 0.92);
+        assert_eq!(cfg.rpm_full_ratio, 0.97);
+        assert_eq!(cfg.rpm_rt_max, 75);
+        assert_eq!(cfg.rpm_pulse_hz, 7.5);
+        assert_eq!(cfg.rpm_pulse_depth, 0.35);
+        assert_eq!(cfg.rpm_pulse_shape, "sine");
+        assert_eq!(cfg.rpm_pulse_duty, 0.50);
+        assert!(cfg.shift_pulse_enabled);
+        assert_eq!(cfg.shift_pulse_strength, 140);
+        assert_eq!(cfg.shift_pulse_ms, 65);
+        assert_eq!(cfg.grip_rumble_gain, 0.5);
         assert_eq!(cfg.grip_gain, 1.1);
         assert_eq!(cfg.grip_attack, 0.36);
         assert_eq!(cfg.grip_release, 0.18);
-        assert_eq!(cfg.lt_attack, 0.50);
-        assert_eq!(cfg.lt_release, 0.28);
-        assert_eq!(cfg.lt_slew_up, 28.0);
-        assert_eq!(cfg.lt_abs_pulse_hz, 10.0);
 
         let mut e = HapticsEngine::from_config(&cfg);
         let hard = braking_full_slip();
-        // LT attack 0.5 gives 47.5, capped by slew_up=28 on the first tick.
-        assert_eq!(e.update(&hard)[CH_LEFT_TRIGGER], 28);
+        // Instant attack: the first tick already hits the pulse peak (95).
+        assert_eq!(e.update(&hard)[CH_LEFT_TRIGGER], 95);
         let mut lt_min = 255u8;
         let mut lt_max = 0u8;
         for _ in 0..90 {
@@ -2822,16 +3273,39 @@ mod tests {
             lt_max = lt_max.max(out[CH_LEFT_TRIGGER]);
             assert_eq!(out[CH_RIGHT_TRIGGER], 0);
         }
-        assert!(lt_max > 60 && lt_max <= 95, "default LT max={lt_max}");
+        assert!((lt_max >= 92 && lt_max <= 95), "default LT max={lt_max}");
         assert!(lt_min < lt_max, "default ABS pulse should modulate LT");
         assert!(lt_min >= 30, "default LT must never mute: {lt_min}");
 
-        // RT stays completely unsmoothed by default.
+        // RT: full rear wheelspin (slip 14) at the new Default tuning:
+        // smoothstep(0.85,18,14) ~ 0.862 -> ^1.6 * 140 ~ 110, instant attack.
         let mut e = HapticsEngine::from_config(&cfg);
-        assert_eq!(e.update(&wheelspin())[CH_RIGHT_TRIGGER], 80);
+        let rt_spin = e.update(&wheelspin())[CH_RIGHT_TRIGGER];
+        assert!(
+            (104..=116).contains(&rt_spin),
+            "default wheelspin RT was {rt_spin}"
+        );
 
-        // Default calibrated surface rumble is quiet: raw 0.20 is filtered out,
-        // while a strong 0.60 off-road signal still produces a controlled hum.
+        // Default redline pulse (7.5 Hz, sine, depth 0.35) modulates RT without muting.
+        let mut e = HapticsEngine::from_config(&cfg);
+        let mut red = redline_straight();
+        red.current_engine_rpm = 9_700.0; // 0.97 -> full 75
+        let mut rpm_min = 255u8;
+        let mut rpm_max = 0u8;
+        for _ in 0..40 {
+            let out = e.update(&red)[CH_RIGHT_TRIGGER];
+            rpm_min = rpm_min.min(out);
+            rpm_max = rpm_max.max(out);
+        }
+        assert!(rpm_max <= 75 && rpm_max >= 60, "default RPM max={rpm_max}");
+        assert!(rpm_min < rpm_max, "default RPM pulse should modulate RT");
+        assert!(
+            rpm_min >= 30,
+            "default RPM pulse must never mute: {rpm_min}"
+        );
+
+        // Default surface rumble: raw 0.20 is still filtered out by min_active,
+        // 0.60 off-road gives a confident hum (~63), 1.0 kerb ~102.
         let level = |rumble: f32| -> u8 {
             let mut e = HapticsEngine::from_config(&cfg);
             let mut t = coast_no_slip();
@@ -2841,11 +3315,16 @@ mod tests {
             }
             e.update(&t)[CH_LEFT_GRIP]
         };
-        assert_eq!(level(0.20), 0, "0.20 rumble must be silenced by default");
+        assert_eq!(level(0.20), 0, "0.20 rumble stays below min_active");
         let strong = level(0.60);
         assert!(
-            (16..=48).contains(&strong),
-            "0.60 rumble with gain 0.25 -> {strong}"
+            (56..=70).contains(&strong),
+            "0.60 rumble with gain 0.5 -> {strong}"
+        );
+        let kerb = level(1.0);
+        assert!(
+            (96..=108).contains(&kerb),
+            "1.0 rumble with gain 0.5 -> {kerb}"
         );
 
         // Crash side balance default 0.40 is asymmetric but not fully one-sided.
@@ -2860,6 +3339,245 @@ mod tests {
             "default crash side balance 0.40 -> right {}",
             out[CH_RIGHT_GRIP]
         );
+    }
+
+    #[test]
+    fn default_abs_pulse_modulates_lt_at_7_5_hz_and_30_hz() {
+        assert_eq!(Config::default().send_rate_hz, 30);
+        let mut e = HapticsEngine::from_config(&Config::default());
+        let hard = braking_full_slip();
+        let mut min_out = 255u8;
+        let mut max_out = 0u8;
+        let mut outputs = Vec::new();
+        for _ in 0..8 {
+            let out = e.update(&hard)[CH_LEFT_TRIGGER];
+            outputs.push(out);
+            min_out = min_out.min(out);
+            max_out = max_out.max(out);
+        }
+        // 7.5 Hz at 30 Hz = 4 ticks per period: 95 -> 82 -> 66 -> 78 -> 95...
+        assert!(
+            (64..=69).contains(&min_out),
+            "default 7.5 Hz ABS pulse trough was {min_out} ({outputs:?})"
+        );
+        assert!(
+            (93..=95).contains(&max_out),
+            "default 7.5 Hz ABS pulse peak was {max_out} ({outputs:?})"
+        );
+        assert!(min_out < max_out);
+        assert_eq!(outputs[0], 95, "first tick starts at pulse peak");
+        assert_eq!(outputs[4], 95, "pulse repeats after 4 ticks at 30 Hz");
+    }
+
+    #[test]
+    fn single_packet_suspension_impact_between_ticks_is_latched() {
+        let mut e = engine();
+        let base = coast_no_slip();
+        // Warm up past the 0.5 s spawn blackout with constant suspension.
+        for _ in 0..20 {
+            assert_eq!(e.update(&base), [0, 0, 0, 0]);
+        }
+        // Two packets arrive between two 30 Hz ticks at 60 Hz spacing: the first
+        // has a 5.5 cm right-side suspension jump, the second holds the new height.
+        let mut spike = base.clone();
+        spike.suspension_travel_m = [0.055, 0.110, 0.055, 0.110];
+        spike.timestamp_ms = 16;
+        let mut after = base.clone();
+        after.suspension_travel_m = spike.suspension_travel_m;
+        after.timestamp_ms = 33;
+        e.observe_packet(&spike);
+        e.observe_packet(&after);
+        // The tick's own frame (`after`) has no delta; the latched spike must survive.
+        let out = e.tick(&after);
+        assert!(
+            out[CH_RIGHT_GRIP] > 0,
+            "right grip missed the 1-frame suspension spike: {out:?}"
+        );
+        assert_eq!(out[CH_LEFT_GRIP], 0, "left grip must stay silent: {out:?}");
+    }
+
+    #[test]
+    fn single_packet_rumble_and_slip_spikes_between_ticks_are_latched() {
+        // Rumble spike on the left wheels only.
+        let mut e = engine();
+        let base = coast_no_slip();
+        let mut rumble = base.clone();
+        rumble.surface_rumble = [1.0, 0.0, 1.0, 0.0];
+        rumble.timestamp_ms = 16;
+        let mut after = base.clone();
+        after.timestamp_ms = 33;
+        e.observe_packet(&rumble);
+        e.observe_packet(&after);
+        let out = e.tick(&after);
+        assert!(
+            out[CH_LEFT_GRIP] > 0,
+            "left grip missed the 1-frame rumble spike: {out:?}"
+        );
+        assert_eq!(
+            out[CH_RIGHT_GRIP], 0,
+            "right grip must stay silent: {out:?}"
+        );
+
+        // Wheelspin / slip spike followed by a clean coast frame before the tick.
+        let mut e = engine();
+        let mut spin = wheelspin();
+        spin.timestamp_ms = 16;
+        let mut after = coast_no_slip();
+        after.timestamp_ms = 33;
+        e.observe_packet(&spin);
+        e.observe_packet(&after);
+        let out = e.tick(&after);
+        assert_eq!(
+            out[CH_RIGHT_TRIGGER], 80,
+            "RT missed the 1-frame wheelspin spike: {out:?}"
+        );
+        assert!(
+            out[CH_RIGHT_GRIP] > 0,
+            "grips missed the 1-frame slip spike: {out:?}"
+        );
+    }
+
+    #[test]
+    fn packet_impact_handles_timestamp_wrap_and_ignores_gaps() {
+        // Timestamp wraps through u32::MAX -> 0 with a valid 33 ms delta.
+        let mut e = engine();
+        let mut base = coast_no_slip();
+        let last_warmup_ts = u32::MAX - 10;
+        let mut ts = last_warmup_ts.wrapping_sub(19 * 33);
+        for _ in 0..20 {
+            base.timestamp_ms = ts;
+            let _ = e.update(&base);
+            ts = ts.wrapping_add(33);
+        }
+        let mut spike = base.clone();
+        spike.suspension_travel_m = [0.110; 4];
+        spike.timestamp_ms = 22; // 22 - (u32::MAX - 10) wraps to 33 ms
+        assert_eq!(22u32.wrapping_sub(last_warmup_ts), 33);
+        let out = e.update(&spike);
+        assert!(
+            out[CH_LEFT_GRIP] > 0 && out[CH_RIGHT_GRIP] > 0,
+            "impact across TimestampMS wrap was lost: {out:?}"
+        );
+
+        // A pause / teleport gap (> 200 ms) and a zero delta must not create an impact.
+        for gap in [0u32, 250u32] {
+            let mut e = engine();
+            let mut base = coast_no_slip();
+            for i in 0..20u32 {
+                base.timestamp_ms = 1_000 + i * 33;
+                let _ = e.update(&base);
+            }
+            let mut spike = base.clone();
+            spike.suspension_travel_m = [0.110; 4]; // 5.5 cm, below crash fallback 6.5 cm
+            spike.timestamp_ms = base.timestamp_ms + gap;
+            assert_eq!(
+                e.update(&spike),
+                [0, 0, 0, 0],
+                "gap {gap} ms must not trigger a false impact"
+            );
+        }
+    }
+
+    #[test]
+    fn crash_accel_estimator_handles_timestamp_wrap() {
+        let mut est = CrashAccelEstimator::default();
+        let mut a = crash_plain_frame(u32::MAX - 10, 20.0);
+        a.acceleration = [0.0; 3];
+        assert_eq!(est.update(&a), 0.0);
+        let mut b = crash_plain_frame(23, 10.0); // dt = 34 ms across the wrap
+        b.acceleration = [0.0; 3];
+        let v = est.update(&b);
+        assert!((v - 10.0 / 0.034).abs() < 1.0, "wrap speed drop -> {v}");
+    }
+
+    #[test]
+    fn gear_11_is_ignored_by_shift_pulse_redline_and_limiter() {
+        assert_eq!(forward_gear(0), None);
+        assert_eq!(forward_gear(1), Some(1));
+        assert_eq!(forward_gear(10), Some(10));
+        assert_eq!(forward_gear(11), None);
+        assert_eq!(forward_gear(255), None);
+
+        let make = || {
+            engine_with(|c| {
+                c.shift_pulse_enabled = true;
+                c.shift_pulse_strength = 45;
+                c.shift_pulse_ms = 65; // 30 Hz: 2 ticks
+                c.rt_attack = 1.0;
+                c.rt_release = 1.0;
+                c.rt_slew_up = 255.0;
+            })
+        };
+        let step = |e: &mut HapticsEngine, gear: u8| -> u8 {
+            e.update(&shift_frame(gear, 0.95))[CH_RIGHT_TRIGGER]
+        };
+
+        // 4 -> 11 -> 3 under throttle: no pulse on 11 and none on the downshift to 3.
+        let mut e = make();
+        assert_eq!(step(&mut e, 4), 0);
+        assert_eq!(step(&mut e, 11), 0);
+        assert_eq!(step(&mut e, 3), 0);
+        assert_eq!(step(&mut e, 3), 0);
+
+        // 3 -> 11 -> 4 under throttle: the upshift to 4 still pulses.
+        let mut e = make();
+        assert_eq!(step(&mut e, 3), 0);
+        assert_eq!(step(&mut e, 11), 0);
+        assert_eq!(step(&mut e, 4), 45);
+        assert_eq!(step(&mut e, 4), 45);
+        assert_eq!(step(&mut e, 4), 0);
+
+        // No remembered forward gear: 11 -> 1 and 0 -> 1 never pulse.
+        let mut e = make();
+        assert_eq!(step(&mut e, 11), 0);
+        assert_eq!(step(&mut e, 1), 0);
+        assert_eq!(step(&mut e, 2), 45);
+        let mut e = make();
+        assert_eq!(step(&mut e, 0), 0);
+        assert_eq!(step(&mut e, 1), 0);
+        assert_eq!(step(&mut e, 2), 45);
+    }
+
+    #[test]
+    fn smoothing_is_normalized_to_tick_duration_across_send_rates() {
+        let hard = braking_full_slip(); // full-slip LT target = 95
+
+        // No slew limit: two 60 Hz ticks match one 30 Hz tick for lt_attack = 0.5.
+        let mut e30 = engine_with(|c| {
+            c.send_rate_hz = 30;
+            c.lt_attack = 0.5;
+            c.lt_release = 1.0;
+            c.lt_slew_up = 255.0;
+        });
+        let out30 = e30.update(&hard)[CH_LEFT_TRIGGER];
+        let mut e60 = engine_with(|c| {
+            c.send_rate_hz = 60;
+            c.lt_attack = 0.5;
+            c.lt_release = 1.0;
+            c.lt_slew_up = 255.0;
+        });
+        let first = e60.update(&hard)[CH_LEFT_TRIGGER];
+        let second = e60.update(&hard)[CH_LEFT_TRIGGER];
+        assert!(
+            (i32::from(second) - i32::from(out30)).abs() <= 1,
+            "30 Hz one tick={out30}, 60 Hz two ticks={first}->{second}"
+        );
+        assert!(first < out30 && first > 0, "first 60 Hz tick={first}");
+
+        // With slew limit 28: 30 Hz rises 28 per tick; 60 Hz rises 14 per tick.
+        let mut s30 = engine_with(|c| {
+            c.send_rate_hz = 30;
+            c.lt_attack = 0.5;
+            c.lt_slew_up = 28.0;
+        });
+        assert_eq!(s30.update(&hard)[CH_LEFT_TRIGGER], 28);
+        let mut s60 = engine_with(|c| {
+            c.send_rate_hz = 60;
+            c.lt_attack = 0.5;
+            c.lt_slew_up = 28.0;
+        });
+        assert_eq!(s60.update(&hard)[CH_LEFT_TRIGGER], 14);
+        assert_eq!(s60.update(&hard)[CH_LEFT_TRIGGER], 28);
     }
 
     #[test]

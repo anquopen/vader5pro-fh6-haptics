@@ -2134,7 +2134,7 @@ checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
 
 [[package]]
 name = "vader5-fh6-haptics"
-version = "0.1.0-beta.1"
+version = "0.2.0-beta"
 dependencies = [
  "eframe",
  "hidapi",

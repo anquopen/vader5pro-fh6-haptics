@@ -3,3 +3,5 @@ dist/
 *.log
 *.log.1
 config.json
+config.json.bak
+config.json.*.tmp

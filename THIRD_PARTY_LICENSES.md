@@ -10,7 +10,7 @@ It bundles the following third-party resources and builds upon the references be
 - **License:** SIL Open Font License 1.1 — see `assets/fonts/OFL-GoogleSans.txt`
 - **Source:** <https://github.com/googlefonts/googlesans> (release `v14.000`, static TTFs)
 - **Usage:** primary interface font (`ui_font = "google_sans"`).
-- **Copyright:** Copyright 2022 The Google Sans Flex Project Authors.
+- **Copyright:** Copyright 2025 The Google Sans Project Authors (github.com/googlefonts/googlesans).
 
 ### JetBrains Mono
 - **Files:** `assets/fonts/JetBrainsMono-Regular.ttf`, `assets/fonts/JetBrainsMono-SemiBold.ttf`
@@ -20,6 +20,27 @@ It bundles the following third-party resources and builds upon the references be
 - **Copyright:** Copyright 2020 The JetBrains Mono Project Authors.
 
 The `system` font option loads Segoe UI and Consolas from the user's own Windows installation; those fonts are not redistributed with this project.
+
+### egui / epaint default fonts (`epaint_default_fonts` 0.38.1)
+The GUI is built on `eframe` / `egui` with the `default_fonts` feature. `FontDefinitions::default()`
+embeds a small set of fallback fonts from the `epaint_default_fonts` crate
+(<https://github.com/emilk/egui/tree/main/crates/epaint_default_fonts>); our UI fonts use them as
+fallbacks for glyphs and emoji not present in Google Sans / JetBrains Mono. Their license texts are
+bundled in `assets/licenses/egui/`:
+
+- **Hack Regular** (`Hack-Regular.ttf`, bundled fallback monospace font) — MIT License
+  (Copyright 2018 Source Foundry Authors), with DejaVu (public domain) and Bitstream Vera
+  (Bitstream Vera License) components — see `assets/licenses/egui/Hack-Regular.txt`.
+- **Ubuntu Light** (`Ubuntu-Light.ttf`, bundled fallback proportional font) — Ubuntu Font
+  Licence 1.0 (Copyright Canonical Ltd.) — see `assets/licenses/egui/UFL.txt`.
+- **egui icons** (`egui-icons.ttf`, a subset of `emoji-icon-font.ttf` by John Slegers with the
+  Android, Apple, GitHub, Windows and `git` glyphs) — MIT License (Copyright 2014 John Slegers) —
+  see `assets/licenses/egui/emoji-icon-font-mit-license.txt`.
+- **Noto Emoji / full emoji-icon-font** — the license texts shipped with the crate are included
+  for completeness: `assets/licenses/egui/OFL.txt` (SIL Open Font License 1.1, Noto Emoji) and
+  `assets/licenses/egui/emoji-icon-font-mit-license.txt` (MIT, emoji-icon-font). The full
+  `NotoEmoji-Regular.ttf` / `emoji-icon-font.ttf` files belong to the crate's optional
+  `monochrome_emoji_fonts` feature and are not enabled in this build.
 
 ## References and protocol documentation
 

@@ -77,6 +77,7 @@ pub struct S {
     pub preset_drift: &'static str,
     pub preset_comfort: &'static str,
     pub preset_reset: &'static str,
+    pub preset_undo: &'static str,
 
     // Units
     pub unit_ms: &'static str,
@@ -147,6 +148,16 @@ pub struct S {
     pub par_lt_slip_full_d: &'static str,
     pub par_lt_abs_pulse_t: &'static str,
     pub par_lt_abs_pulse_d: &'static str,
+
+    // Shared pulse waveform controls (LT ABS and RT RPM)
+    pub pulse_shape_label: &'static str,
+    pub pulse_shape_smooth: &'static str,
+    pub pulse_shape_punch: &'static str,
+    pub pulse_shape_hint: &'static str,
+    pub par_pulse_depth_t: &'static str,
+    pub par_pulse_depth_d: &'static str,
+    pub par_pulse_duty_t: &'static str,
+    pub par_pulse_duty_d: &'static str,
 
     // Section 4: wheelspin / RT
     pub sec_spin_title: &'static str,
@@ -355,6 +366,7 @@ pub struct S {
     pub toast_saved: &'static str,
     pub toast_reloaded: &'static str,
     pub toast_reset: &'static str,
+    pub toast_undo: &'static str,
     pub toast_log_disabled: &'static str,
     pub toast_log_cleared: &'static str,
     pub now_not_found: &'static str,
@@ -514,6 +526,7 @@ impl S {
     }
 
     pub fn fmt_socket(&self, err: &str) -> String {
+        let err = localize_error(err, self.lang);
         if self.lang.is_en() {
             format!("Socket: {err}")
         } else {
@@ -554,6 +567,7 @@ impl S {
     }
 
     pub fn save_error_toast(&self, err: &str) -> String {
+        let err = localize_error(err, self.lang);
         if self.lang.is_en() {
             format!("Save error: {err}")
         } else {
@@ -562,6 +576,7 @@ impl S {
     }
 
     pub fn load_error_toast(&self, err: &str) -> String {
+        let err = localize_error(err, self.lang);
         if self.lang.is_en() {
             format!("Failed to load: {err}")
         } else {
@@ -569,8 +584,8 @@ impl S {
         }
     }
 
-    /// Synced with `Cargo.toml` (`version = "0.1.0-beta.1"`):
-    /// "Бета 0.1 (v0.1.0-beta.1)" / "Beta 0.1 (v0.1.0-beta.1)".
+    /// Synced with `Cargo.toml` (`version = "0.2.0-beta"`):
+    /// "Бета 0.2 (v0.2.0-beta)" / "Beta 0.2 (v0.2.0-beta)".
     pub fn about_version(&self) -> String {
         format!(
             "{}{})",
@@ -623,6 +638,7 @@ static RU: S = S {
     preset_drift: "Дрифт и гравий",
     preset_comfort: "Мягкий комфорт",
     preset_reset: "Сбросить",
+    preset_undo: "Отменить",
 
     unit_ms: "мс",
     unit_kmh: "км/ч",
@@ -688,7 +704,15 @@ static RU: S = S {
     par_lt_slip_full_t: "Полная блокировка при скольжении",
     par_lt_slip_full_d: "Скольжение, при котором торможение выходит на полную силу.",
     par_lt_abs_pulse_t: "Импульс ABS, частота пульсации",
-    par_lt_abs_pulse_d: "0 — ровная вибрация; 8–12 Гц — аккуратный треск ABS на блокировке.",
+    par_lt_abs_pulse_d: "0 — ровная вибрация; 6–12 Гц — аккуратный треск ABS на блокировке (по умолчанию 7.5 Гц).",
+    pulse_shape_label: "Форма пульсации",
+    pulse_shape_smooth: "Плавная",
+    pulse_shape_punch: "Удар",
+    pulse_shape_hint: "Плавная — мягкая синусоида; Удар — резкий прямоугольный стук (скважность ниже). При 30 Гц самый чёткий удар получается на 3–7.5 Гц; для резкого стука лучше release = 0.8–1.0.",
+    par_pulse_depth_t: "Глубина пульсации",
+    par_pulse_depth_d: "0% — ровная вибрация; 35% — мягкая модуляция; 100% — полный сброс в 0 между ударами.",
+    par_pulse_duty_t: "Скважность импульса (доля включения)",
+    par_pulse_duty_d: "Для формы «Удар»: доля времени, когда мотор включён (10–90%).",
 
     sec_spin_title: "Разгон и пробуксовка (правый курок RT)",
     sec_spin_sub: "Отклик правого курка на срыв ведущих колёс в пробуксовку",
@@ -718,7 +742,7 @@ static RU: S = S {
     par_shift_enabled_t: "Импульс переключения передач",
     par_shift_enabled_d: "Короткий толчок RT при переключении вверх с нажатым газом.",
     par_shift_strength_t: "Сила импульса переключения",
-    par_shift_strength_d: "Насколько сильно коротить RT в момент переключения (0–255).",
+    par_shift_strength_d: "Сила толчка RT при переключении (0–255); не зависит от потолка rt_max.",
     par_shift_ms_t: "Длительность импульса переключения",
     par_shift_ms_d: "Сколько миллисекунд держится толчок при переключении.",
 
@@ -818,7 +842,7 @@ static RU: S = S {
 
     about_title: "О программе",
     about_sub: "Версия, автор, лицензия и ссылка на проект",
-    about_version_prefix: "Бета 0.1 (v",
+    about_version_prefix: "Бета 0.2 (v",
     about_author_label: "Автор",
     about_license_label: "Лицензия",
     about_license: "MIT License",
@@ -893,10 +917,105 @@ static RU: S = S {
     toast_saved: "config.json сохранён",
     toast_reloaded: "config.json перечитан с диска",
     toast_reset: "Сброшено к основному пресету",
+    toast_undo: "Предыдущие настройки восстановлены",
     toast_log_disabled: "Файл лога отключён (включите запись в Настройках)",
     toast_log_cleared: "Экранный лог очищен",
     now_not_found: "Сейчас: не найден",
 };
+
+/// Translates known Russian error templates from `net.rs`, `config.rs` and
+/// `runtime.rs` for the English UI, preserving ports, paths and OS error text.
+/// Russian output is returned unchanged.
+pub fn localize_error(err: &str, lang: Lang) -> String {
+    if !lang.is_en() {
+        return err.to_string();
+    }
+    if let Some(rest) = err.strip_prefix("не удалось занять UDP ") {
+        if let Some(rest) =
+            rest.strip_suffix(". Возможно, порт уже занят другим экземпляром утилиты")
+        {
+            if let Some((addr, sys)) = rest.split_once(": ") {
+                return format!(
+                    "could not bind UDP {addr}: {sys}. The port may already be in use by another instance of the utility"
+                );
+            }
+        }
+    }
+    if let Some(rest) = err.strip_prefix("некорректный bind_addr '") {
+        if let Some(rest) = rest.strip_suffix(" (нужен IP:порт)") {
+            if let Some((addr, parse)) = rest.split_once("': ") {
+                return format!("invalid bind_addr '{addr}': {parse} (expected IP:port)");
+            }
+        }
+    }
+    if err == "bind_addr: порт 0 не подходит, укажите например 127.0.0.1:20440"
+    {
+        return "bind_addr: port 0 is not valid, use for example 127.0.0.1:20440".to_string();
+    }
+    if let Some(rest) = err.strip_prefix("порт ") {
+        if let Some(port) = rest.strip_suffix(
+            " находится в диапазоне 5200–5300, который FH6 занимает своим исходящим сокетом; выберите 127.0.0.1:20440",
+        ) {
+            return format!(
+                "port {port} is in the 5200–5300 range reserved by FH6 for its outgoing socket; choose 127.0.0.1:20440"
+            );
+        }
+    }
+    if let Some(rest) = err.strip_prefix("не удалось настроить новый UDP-сокет: ")
+    {
+        if let Some((sys, old)) = rest.split_once("; адрес не изменён, остаётся ")
+        {
+            return format!(
+                "could not set up the new UDP socket: {sys}; address unchanged, keeping {old}"
+            );
+        }
+    }
+    if let Some(rest) = err.strip_prefix("новый bind_addr '") {
+        if let Some(rest) = rest.strip_suffix(").") {
+            if let Some((addr, rest)) = rest.split_once("' не применён: ") {
+                if let Some((sys, old)) = rest.split_once(". Остаётся прежний адрес (")
+                {
+                    return format!(
+                        "new bind_addr '{addr}' was not applied: {sys}. Keeping the previous address ({old})."
+                    );
+                }
+            }
+        }
+    }
+    if let Some(rest) = err.strip_prefix("не удалось перевести UDP-сокет в nonblocking: ")
+    {
+        return format!("could not switch the UDP socket to nonblocking: {rest}");
+    }
+    if let Some(rest) = err.strip_prefix("сериализация config.json: ") {
+        return format!("serializing config.json: {rest}");
+    }
+    // `load()` wraps parse errors as "{e} в {path}".
+    if let Some((head, path)) = err.rsplit_once(" в ") {
+        if head.starts_with("некорректный JSON: ") {
+            return format!("{} in {path}", localize_error(head, lang));
+        }
+    }
+    if let Some(rest) = err.strip_prefix("некорректный JSON: ") {
+        return format!("invalid JSON: {rest}");
+    }
+    for (ru, en) in [
+        ("не удалось прочитать ", "could not read "),
+        ("не удалось создать ", "could not create "),
+        ("не удалось записать ", "could not write "),
+        ("не удалось заменить ", "could not replace "),
+    ] {
+        if let Some(rest) = err.strip_prefix(ru) {
+            if let Some((path, sys)) = rest.split_once(": ") {
+                return format!("{en}{path}: {sys}");
+            }
+        }
+    }
+    if let Some(path) = err.strip_suffix(" удалён или недоступен; оставляю прежний конфиг")
+    {
+        return format!("{path} was removed or is unavailable; keeping the previous config");
+    }
+    err.to_string()
+}
 
 static EN: S = S {
     lang: Lang::En,
@@ -941,6 +1060,7 @@ static EN: S = S {
     preset_drift: "Drift & Gravel",
     preset_comfort: "Smooth Comfort",
     preset_reset: "Reset",
+    preset_undo: "Undo",
 
     unit_ms: "ms",
     unit_kmh: "km/h",
@@ -1006,7 +1126,15 @@ static EN: S = S {
     par_lt_slip_full_t: "Full lock slip threshold",
     par_lt_slip_full_d: "Slip value at which braking reaches full strength.",
     par_lt_abs_pulse_t: "ABS pulse frequency",
-    par_lt_abs_pulse_d: "0 gives steady vibration; 8–12 Hz adds a neat ABS chatter under lockup.",
+    par_lt_abs_pulse_d: "0 gives steady vibration; 6–12 Hz adds a neat ABS chatter under lockup (default 7.5 Hz).",
+    pulse_shape_label: "Pulse shape",
+    pulse_shape_smooth: "Smooth",
+    pulse_shape_punch: "Punch",
+    pulse_shape_hint: "Smooth is a soft sine wave; Punch is a sharp square knock (duty below). At 30 Hz the clearest knock is around 3–7.5 Hz; for the sharpest punch use release = 0.8–1.0.",
+    par_pulse_depth_t: "Pulse depth",
+    par_pulse_depth_d: "0% gives steady vibration; 35% is soft modulation; 100% drops fully to 0 between hits.",
+    par_pulse_duty_t: "Pulse duty (on-time share)",
+    par_pulse_duty_d: "For the Punch shape: share of each period when the motor is on (10–90%).",
 
     sec_spin_title: "Acceleration & wheelspin (right trigger RT)",
     sec_spin_sub: "Right trigger response when the driven wheels break traction",
@@ -1036,7 +1164,7 @@ static EN: S = S {
     par_shift_enabled_t: "Gear shift pulse",
     par_shift_enabled_d: "Short RT kick on upshifts while the throttle is held.",
     par_shift_strength_t: "Shift pulse strength",
-    par_shift_strength_d: "How strong the RT kick is at the moment of shifting (0–255).",
+    par_shift_strength_d: "RT kick strength on shifts (0–255); independent of the rt_max ceiling.",
     par_shift_ms_t: "Shift pulse duration",
     par_shift_ms_d: "How many milliseconds the shift kick lasts.",
 
@@ -1136,7 +1264,7 @@ static EN: S = S {
 
     about_title: "About",
     about_sub: "Version, author, license and project link",
-    about_version_prefix: "Beta 0.1 (v",
+    about_version_prefix: "Beta 0.2 (v",
     about_author_label: "Author",
     about_license_label: "License",
     about_license: "MIT License",
@@ -1211,6 +1339,7 @@ static EN: S = S {
     toast_saved: "config.json saved",
     toast_reloaded: "config.json reloaded from disk",
     toast_reset: "Reset to the Default preset",
+    toast_undo: "Previous settings restored",
     toast_log_disabled: "Log file is disabled (enable it in Settings)",
     toast_log_cleared: "On-screen log cleared",
     now_not_found: "Now: not found",

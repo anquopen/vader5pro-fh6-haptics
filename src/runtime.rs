@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 
 /// How long a one-click motor test keeps the selected channel(s) active.
 pub const TEST_MOTOR_DURATION_MS: u64 = 800;
+/// How long the "Stop (0)" button holds all channels at zero even during a race.
+pub const STOP_HOLD_MS: u64 = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameState {
@@ -75,6 +77,8 @@ impl MotorTest {
 #[derive(Debug, Clone)]
 pub enum RuntimeCommand {
     UpdateConfig(Config),
+    /// The GUI explicitly saved `config.json`; sync the watcher before applying.
+    ConfigSaved(Config),
     TestMotor(MotorTest),
     StopMotors,
     ReconnectHid,
@@ -117,6 +121,11 @@ pub struct RuntimeSnapshot {
     pub bound_addr: Option<String>,
     pub bind_error: Option<String>,
     pub last_error: Option<String>,
+
+    /// Bumped only when the worker re-read `config.json` from disk via the watcher.
+    pub config_rev: u64,
+    /// Latest config read from disk by the watcher (for GUI synchronization).
+    pub synced_config: Option<Config>,
 }
 
 impl Default for RuntimeSnapshot {
@@ -148,6 +157,8 @@ impl Default for RuntimeSnapshot {
             bound_addr: None,
             bind_error: None,
             last_error: None,
+            config_rev: 0,
+            synced_config: None,
         }
     }
 }
@@ -218,6 +229,11 @@ impl RuntimeHandle {
 
     pub fn apply_config(&self, config: Config) -> bool {
         self.send(RuntimeCommand::UpdateConfig(config))
+    }
+
+    /// Notifies the worker that the GUI has just written `config.json`.
+    pub fn config_saved(&self, config: Config) -> bool {
+        self.send(RuntimeCommand::ConfigSaved(config))
     }
 
     pub fn test_motor(&self, motor: MotorTest) -> bool {
@@ -387,6 +403,8 @@ struct Worker {
     hid: HidKeeper,
     engine: HapticsEngine,
     output: [u8; 4],
+    /// Per-channel output maxima since the previous `[status]` line.
+    peak_out: [u8; 4],
     last_sent: Option<[u8; 4]>,
     last_send_at: Option<Instant>,
     latest: Option<Telemetry>,
@@ -412,6 +430,8 @@ struct Worker {
     next_tick: Instant,
 
     test_override: Option<TestOverride>,
+    /// While set, the "Stop (0)" button keeps all channels at zero (even in a race).
+    stop_hold_until: Option<Instant>,
     mock_stop: Arc<AtomicBool>,
     mock_join: Option<JoinHandle<()>>,
     mock_active: bool,
@@ -493,6 +513,7 @@ impl Worker {
             hid,
             engine,
             output: [0; 4],
+            peak_out: [0; 4],
             last_sent,
             last_send_at: None,
             latest: None,
@@ -515,6 +536,7 @@ impl Worker {
             tick_len,
             next_tick: now,
             test_override: None,
+            stop_hold_until: None,
             mock_stop,
             mock_join: None,
             mock_active: false,
@@ -543,9 +565,14 @@ impl Worker {
                         self.shared.publish(|s| s.last_error = Some(e));
                     }
                     Ok(candidate) => {
+                        // The file was really re-read from disk: let the GUI adopt it.
+                        self.shared.publish(|s| {
+                            s.config_rev = s.config_rev.wrapping_add(1);
+                            s.synced_config = Some(candidate.clone());
+                        });
+                        dirty = true;
                         if candidate != self.config {
                             self.apply_config(candidate, "горячая перезагрузка", now);
-                            dirty = true;
                         }
                     }
                 }
@@ -623,6 +650,10 @@ impl Worker {
             RuntimeCommand::UpdateConfig(candidate) => {
                 self.apply_config(candidate, "из GUI", now);
             }
+            RuntimeCommand::ConfigSaved(candidate) => {
+                self.watcher.mark_saved();
+                self.apply_config(candidate, "из GUI (сохранено)", now);
+            }
             RuntimeCommand::TestMotor(motor) => {
                 self.start_test_motor(motor, now);
             }
@@ -647,23 +678,27 @@ impl Worker {
         }
     }
 
-    /// Applies a candidate config. A failed rebind of `bind_addr` rejects the
-    /// whole candidate (socket and tuning stay consistent), mirroring the old CLI.
+    /// Applies a candidate config. If a requested `bind_addr` change fails, the
+    /// old socket and old address stay active while all other changed fields are
+    /// still applied. `bind_error` is never cleared while no socket is bound.
     fn apply_config(&mut self, candidate: Config, source: &'static str, now: Instant) {
-        let candidate = candidate.sanitized();
-        if candidate == self.config {
-            self.shared.publish(|s| s.bind_error = None);
+        let mut effective = candidate.sanitized();
+        if effective == self.config {
+            if self.socket.is_some() {
+                self.shared.publish(|s| s.bind_error = None);
+            }
             return;
         }
         // GUI-only preferences (theme/scale/animations) must not reset the engine
         // or spam the log; just remember them for the shutdown config save.
-        if runtime_relevant(&candidate) == runtime_relevant(&self.config) {
-            self.config = candidate;
+        if runtime_relevant(&effective) == runtime_relevant(&self.config) {
+            self.config = effective;
             return;
         }
-        let bind_changed = candidate.bind_addr != self.config.bind_addr;
+        let bind_changed = effective.bind_addr != self.config.bind_addr;
+        let mut bind_failed = false;
         if bind_changed {
-            match bind_udp(&candidate) {
+            match bind_udp(&effective) {
                 Ok((new_socket, new_addr)) => match new_socket.set_nonblocking(true) {
                     Ok(()) => {
                         self.stop_mock("смена bind_addr");
@@ -682,88 +717,116 @@ impl Worker {
                     }
                     Err(e) => {
                         let msg = format!(
-                            "не удалось настроить новый UDP-сокет: {e}; изменения отклонены, остаётся {}",
+                            "не удалось настроить новый UDP-сокет: {e}; адрес не изменён, остаётся {}",
                             self.config.bind_addr
                         );
                         log_warn!("[config] {msg}");
+                        effective.bind_addr = self.config.bind_addr.clone();
+                        bind_failed = true;
                         self.shared.publish(|s| {
                             s.bind_error = Some(msg.clone());
                             s.last_error = Some(msg);
                         });
-                        return;
                     }
                 },
                 Err(e) => {
                     let msg = format!(
-                        "новый bind_addr '{}' не применён: {e}. Остаётся прежний конфиг ({}).",
-                        candidate.bind_addr, self.config.bind_addr
+                        "новый bind_addr '{}' не применён: {e}. Остаётся прежний адрес ({}).",
+                        effective.bind_addr, self.config.bind_addr
                     );
                     log_warn!("[config] {msg}");
+                    effective.bind_addr = self.config.bind_addr.clone();
+                    bind_failed = true;
                     self.shared.publish(|s| {
                         s.bind_error = Some(e.clone());
                         s.last_error = Some(msg);
                     });
-                    return;
                 }
             }
         }
 
-        if candidate.report_id != self.config.report_id
-            || candidate.with_checksum != self.config.with_checksum
-            || candidate.vid != self.config.vid
-            || candidate.pid != self.config.pid
+        if effective.report_id != self.config.report_id
+            || effective.with_checksum != self.config.with_checksum
+            || effective.vid != self.config.vid
+            || effective.pid != self.config.pid
         {
-            let ids_changed = candidate.vid != self.config.vid || candidate.pid != self.config.pid;
+            let ids_changed = effective.vid != self.config.vid || effective.pid != self.config.pid;
             self.hid.update_protocol_full(
-                candidate.vid,
-                candidate.pid,
-                candidate.report_id,
-                candidate.with_checksum,
+                effective.vid,
+                effective.pid,
+                effective.report_id,
+                effective.with_checksum,
             );
             self.last_sent = None;
             self.last_send_at = None;
-            if ids_changed {
-                if self.hid.ensure_connected(now) {
-                    self.last_sent = Some([0, 0, 0, 0]);
-                }
+            if ids_changed && self.hid.ensure_connected(now) {
+                self.last_sent = Some([0, 0, 0, 0]);
             }
         }
 
-        self.tick_len = Duration::from_secs_f64(1.0 / f64::from(candidate.send_rate_hz.max(1)));
-        self.engine.set_config(&candidate);
+        self.tick_len = Duration::from_secs_f64(1.0 / f64::from(effective.send_rate_hz.max(1)));
+        self.engine.set_config(&effective);
         self.peaks.reset_history();
         self.output = [0, 0, 0, 0];
-        // If the socket was down and bind_addr was explicitly changed/retried, try again.
-        if self.socket.is_none() {
-            if let Ok((new_socket, new_addr)) = bind_udp(&candidate) {
-                if new_socket.set_nonblocking(true).is_ok() {
+        // If the socket is still down (initial bind failed) and the address was not
+        // just changed, retry it. A failure updates bind_error instead of clearing it.
+        if self.socket.is_none() && !bind_changed {
+            self.retry_bind_if_needed();
+        }
+        if effective.log_file != self.config.log_file {
+            apply_log_file(effective.log_file);
+        }
+
+        self.config = effective;
+        // Log after ~250 ms of quiet: live slider drags apply instantly but write
+        // a single compact `[config]` line once the user settles.
+        self.config_log_source = source;
+        self.config_log_due = Some(now + Duration::from_millis(250));
+        let keep_error = bind_failed || self.socket.is_none();
+        self.shared.publish(|s| {
+            s.bind_addr = self.config.bind_addr.clone();
+            if !keep_error {
+                s.bind_error = None;
+                s.last_error = None;
+            }
+        });
+    }
+
+    /// Retries binding `config.bind_addr` while no socket is open. Failures
+    /// refresh `bind_error`/`last_error`; a success clears them.
+    fn retry_bind_if_needed(&mut self) {
+        if self.socket.is_some() {
+            return;
+        }
+        match bind_udp(&self.config) {
+            Ok((new_socket, new_addr)) => match new_socket.set_nonblocking(true) {
+                Ok(()) => {
                     self.socket = Some(new_socket);
                     self.bound_addr = Some(new_addr);
                     self.latest = None;
                     self.last_packet_at = None;
                     self.peaks.reset_history();
-                    log_info!("[config] UDP-сокет занят: слушаю {new_addr}");
+                    log_info!("[config] UDP-сокет свободен: слушаю {new_addr}");
                     self.shared.publish(|s| {
                         s.bind_error = None;
                         s.bound_addr = Some(new_addr.to_string());
                     });
                 }
+                Err(e) => {
+                    let msg = format!("не удалось перевести UDP-сокет в nonblocking: {e}");
+                    self.shared.publish(|s| {
+                        s.bind_error = Some(msg.clone());
+                        s.last_error = Some(msg);
+                    });
+                }
+            },
+            Err(e) => {
+                self.shared.publish(|s| {
+                    s.bind_error = Some(e.clone());
+                    s.last_error = Some(e);
+                });
             }
         }
-        if candidate.log_file != self.config.log_file {
-            apply_log_file(candidate.log_file);
-        }
-
-        self.config = candidate;
-        // Log after ~250 ms of quiet: live slider drags apply instantly but write
-        // a single compact `[config]` line once the user settles.
-        self.config_log_source = source;
-        self.config_log_due = Some(now + Duration::from_millis(250));
-        self.shared.publish(|s| {
-            s.bind_addr = self.config.bind_addr.clone();
-            s.bind_error = None;
-            s.last_error = None;
-        });
     }
 
     fn log_config_summary(&self) {
@@ -824,6 +887,7 @@ impl Worker {
             self.stop_motors(now);
             return;
         }
+        self.stop_hold_until = None;
         let levels = motor.levels();
         self.test_override = Some(TestOverride {
             levels,
@@ -851,6 +915,7 @@ impl Worker {
 
     fn stop_motors(&mut self, now: Instant) {
         self.test_override = None;
+        self.stop_hold_until = Some(now + Duration::from_millis(STOP_HOLD_MS));
         self.engine.reset();
         self.output = [0, 0, 0, 0];
         if self.hid.link.is_connected() {
@@ -881,17 +946,7 @@ impl Worker {
         }
         if self.socket.is_none() {
             // Try to bind one more time (e.g. port became free).
-            if let Ok((new_socket, new_addr)) = bind_udp(&self.config) {
-                if new_socket.set_nonblocking(true).is_ok() {
-                    self.socket = Some(new_socket);
-                    self.bound_addr = Some(new_addr);
-                    log_info!("[config] UDP-сокет занят: слушаю {new_addr}");
-                    self.shared.publish(|s| {
-                        s.bind_error = None;
-                        s.bound_addr = Some(new_addr.to_string());
-                    });
-                }
-            }
+            self.retry_bind_if_needed();
         }
         let Some(addr) = self.bound_addr else {
             log_error!(
@@ -1048,6 +1103,11 @@ impl Worker {
                 test_just_ended = true;
             }
         }
+        // Expire the "Stop (0)" hold window.
+        if self.stop_hold_until.is_some_and(|until| tick_now >= until) {
+            self.stop_hold_until = None;
+        }
+        let stop_holding = self.stop_hold_until.is_some();
 
         let watchdog = Duration::from_millis(self.config.watchdog_ms);
         let keepalive = if self.test_override.is_some() {
@@ -1064,7 +1124,11 @@ impl Worker {
             .filter(|t| t.is_race_on);
 
         let engine_output;
-        if let Some(t) = fresh_race {
+        if stop_holding {
+            // "Stop (0)" keeps all motors at zero for STOP_HOLD_MS even in a race.
+            self.engine.reset();
+            engine_output = [0, 0, 0, 0];
+        } else if let Some(t) = fresh_race {
             engine_output = self.engine.tick(t);
             if !self.race_active {
                 log_info!("[race] IsRaceOn=1 — телеметрия пошла, каналы активны");
@@ -1095,6 +1159,9 @@ impl Worker {
             None => engine_output,
         };
         self.output = effective;
+        for (peak, &level) in self.peak_out.iter_mut().zip(&self.output) {
+            *peak = (*peak).max(level);
+        }
 
         // Hysteresis: send on >=hid_min_delta changes, immediate 0 <-> >0
         // transitions, and keepalive ONLY while at least one motor is active.
@@ -1132,6 +1199,8 @@ impl Worker {
             status_now.duration_since(at) <= Duration::from_millis(self.config.watchdog_ms)
         }) && self.latest.as_ref().map_or(false, |t| t.is_race_on);
         let peak = self.peaks.take();
+        let peak_out = self.peak_out;
+        self.peak_out = [0; 4];
         let speed_kmh = crate::metrics::current_speed_kmh(self.latest.as_ref(), racing_now);
         let gear = crate::metrics::current_gear(self.latest.as_ref(), racing_now);
         let (hid_tx, hid_err, max_write_ms) = self.hid.take_stats();
@@ -1168,7 +1237,7 @@ impl Worker {
             } else {
                 let _ = peak.max_crash_a;
                 log_info!(
-                    "[status] udp={:.0}/s br={} {} {} | L/R/LT/RT {}/{}/{}/{} | slip {:.2}/{:.2} rum {:.3} imp {:.4} | {:.1}km/h rpm {:.3} g{} | hid {} tx{} err{} {:.1}ms",
+                    "[status] udp={:.0}/s br={} {} {} | L/R/LT/RT {}/{}/{}/{} (pk {}/{}/{}/{}) | slip {:.2}/{:.2} rum {:.3} imp {:.4} | {:.1}km/h rpm {:.3} g{} | hid {} tx{} err{} {:.1}ms",
                     pps,
                     self.total_bad,
                     age_text,
@@ -1177,6 +1246,10 @@ impl Worker {
                     self.output[CH_RIGHT_GRIP],
                     self.output[CH_LEFT_TRIGGER],
                     self.output[CH_RIGHT_TRIGGER],
+                    peak_out[CH_LEFT_GRIP],
+                    peak_out[CH_RIGHT_GRIP],
+                    peak_out[CH_LEFT_TRIGGER],
+                    peak_out[CH_RIGHT_TRIGGER],
                     peak.max_slip_f,
                     peak.max_slip_r,
                     peak.max_rumble,
@@ -1286,9 +1359,13 @@ impl Worker {
             ),
             None => log_info!("[exit] HID не был подключён; аварийный стоп не требуется."),
         }
-        match config::save(&self.config_path, &self.config) {
-            Ok(()) => log_info!(
+        match config::save_on_exit(&self.config_path, &self.config) {
+            Ok(true) => log_info!(
                 "[exit] config.json сохранён: {}",
+                self.config_path.display()
+            ),
+            Ok(false) => log_warn!(
+                "[exit] {} не читается (ошибка в JSON?), файл не перезаписан",
                 self.config_path.display()
             ),
             Err(e) => log_error!("[exit] Не удалось сохранить config.json: {e}"),

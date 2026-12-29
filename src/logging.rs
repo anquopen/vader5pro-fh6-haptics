@@ -11,6 +11,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub const LOG_FILE_NAME: &str = "vader5-fh6.log";
@@ -36,6 +37,7 @@ struct State {
 
 static LOGGER: OnceLock<Mutex<State>> = OnceLock::new();
 static LOG_RING: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+static RING_REVISION: AtomicU64 = AtomicU64::new(0);
 
 fn logger() -> &'static Mutex<State> {
     LOGGER.get_or_init(|| Mutex::new(State::default()))
@@ -53,7 +55,14 @@ fn push_ring_lines(lines: &[String]) {
             }
             ring.push_back(line.clone());
         }
+        RING_REVISION.fetch_add(1, Ordering::SeqCst);
     }
+}
+
+/// Revision counter bumped whenever the in-memory ring changes, so the GUI can
+/// skip copying up to 2000 log lines when nothing new was logged.
+pub fn ring_revision() -> u64 {
+    RING_REVISION.load(Ordering::SeqCst)
 }
 
 /// Returns a snapshot of the in-memory log ring (oldest first, up to 2000 lines).
@@ -68,6 +77,7 @@ pub fn ring_lines() -> Vec<String> {
 pub fn clear_ring() {
     if let Ok(mut ring) = log_ring().lock() {
         ring.clear();
+        RING_REVISION.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -402,6 +412,18 @@ mod tests {
             ring.back().unwrap(),
             &format!("[{:04}] line", LOG_RING_CAPACITY + 24)
         );
+    }
+
+    #[test]
+    fn ring_revision_advances_on_push_and_clear() {
+        // Global ring: only this test touches it directly.
+        let before = ring_revision();
+        push_ring_lines(&["[00:00:00] [test] revision".to_string()]);
+        let after_push = ring_revision();
+        assert!(after_push > before);
+        clear_ring();
+        let after_clear = ring_revision();
+        assert!(after_clear > after_push);
     }
 
     #[test]

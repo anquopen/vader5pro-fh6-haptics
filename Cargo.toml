@@ -1,6 +1,6 @@
 [package]
 name = "vader5-fh6-haptics"
-version = "0.1.0-beta.1"
+version = "0.2.0-beta"
 edition = "2021"
 description = "Vader5Pro Haptic Manager for FH6 — portable 4-channel haptics bridge and desktop GUI for Flydigi Vader 5 Pro and Forza Horizon 6 UDP telemetry"
 license = "MIT"
@@ -34,3 +34,4 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
+trim-paths = "object"

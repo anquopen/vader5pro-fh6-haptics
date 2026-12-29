@@ -31,13 +31,13 @@ fn main() {
         res.set("OriginalFilename", "vader5-fh6-haptics.exe");
         res.set("CompanyName", "anquopen");
         // Windows VERSIONINFO numeric fields (semver pre-release suffix is shown in the GUI).
-        res.set("ProductVersion", "0.1.0.0");
-        res.set("FileVersion", "0.1.0.0");
+        res.set("ProductVersion", "0.2.0.0");
+        res.set("FileVersion", "0.2.0.0");
         res.set(
             "LegalCopyright",
             "Copyright (c) 2026 anquopen. MIT License; bundled fonts under SIL OFL 1.1",
         );
-        res.set("Comments", "Beta 0.1 (v0.1.0-beta.1)");
+        res.set("Comments", "Beta 0.2 (v0.2.0-beta)");
         // Non-fatal fallback: runtime still sets the window icon and uses the fonts,
         // but Windows Explorer will lack the embedded icon if no rc/windres is found.
         if let Err(e) = res.compile() {

@@ -804,7 +804,37 @@ fn m3_slider(
 struct SliderEdit {
     id: String,
     buffer: String,
+    /// Text shown when the editor was opened; unchanged text is never snapped.
+    initial: String,
     just_opened: bool,
+}
+
+/// Applies manually typed slider text. Unchanged text leaves the value alone
+/// (no snapping to `step`); a new finite value is clamped to `range` but kept
+/// exact so values like 7.2 or 0.32 survive.
+fn commit_slider_text(
+    value: &mut f32,
+    buffer: &str,
+    initial: &str,
+    range: &std::ops::RangeInclusive<f32>,
+) -> bool {
+    if buffer.trim() == initial.trim() {
+        return false;
+    }
+    let cleaned = buffer.trim().replace(',', ".");
+    let Ok(parsed) = cleaned.parse::<f32>() else {
+        return false;
+    };
+    if !parsed.is_finite() {
+        return false;
+    }
+    let clamped = parsed.clamp(*range.start(), *range.end());
+    if (clamped - *value).abs() > 1e-6 {
+        *value = clamped;
+        true
+    } else {
+        false
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -871,23 +901,16 @@ fn slider_row(
                         if cancel {
                             *edit = None;
                         } else if commit {
-                            let parsed = edit.as_ref().and_then(|e| {
-                                let cleaned = e.buffer.trim().replace(',', ".");
-                                cleaned.parse::<f32>().ok()
-                            });
-                            if let Some(v) = parsed {
-                                if v.is_finite() {
-                                    let snapped = quantize(v, &range, step);
-                                    if (snapped - *value).abs() > 1e-6 {
-                                        *value = snapped;
-                                        *changed = true;
-                                    }
+                            if let Some(e) = edit.as_ref() {
+                                if commit_slider_text(value, &e.buffer, &e.initial, &range) {
+                                    *changed = true;
                                 }
                             }
                             *edit = None;
                         }
                     } else {
-                        let mut text = format_value(*value, decimals);
+                        let value_text = format_value(*value, decimals);
+                        let mut text = value_text.clone();
                         if !unit.is_empty() {
                             text.push(' ');
                             text.push_str(unit);
@@ -895,7 +918,8 @@ fn slider_row(
                         if badge_button(ui, pal, &text, true).clicked() {
                             *edit = Some(SliderEdit {
                                 id: id.to_string(),
-                                buffer: format_value(*value, decimals),
+                                buffer: value_text.clone(),
+                                initial: value_text,
                                 just_opened: true,
                             });
                         }
@@ -1340,7 +1364,21 @@ fn preset_config(base: &Config, preset: Preset) -> Config {
             // Config::default() is the calibrated Default / «Основной» preset.
         }
         Preset::DryTrack => {
-            // No software smoothing at all, crisp limiter pulse, sharp tires/suspension.
+            // config.sport.json: no software smoothing, crisp 6.5 Hz limiter pulse,
+            // higher caps, sharper wheelspin/suspension, no ABS pulse.
+            // Fields changed in Config::default() are pinned to their old preset values.
+            c.slip_deadzone = 0.9;
+            c.rt_slip_full = 6.0;
+            c.rpm_start_ratio = 0.9;
+            c.rpm_full_ratio = 0.95;
+            c.rpm_rt_max = 45;
+            c.rpm_pulse_hz = 6.5;
+            c.shift_pulse_strength = 90;
+            c.shift_pulse_ms = 70;
+            c.lt_max = 110;
+            c.rt_max = 90;
+            c.rt_min_active = 8;
+            c.rt_gamma = 1.0;
             c.lt_attack = 1.0;
             c.lt_release = 1.0;
             c.lt_slew_up = 255.0;
@@ -1348,36 +1386,67 @@ fn preset_config(base: &Config, preset: Preset) -> Config {
             c.rt_attack = 1.0;
             c.rt_release = 1.0;
             c.rt_slew_up = 255.0;
+            c.drift_side_balance = 0.8;
+            c.grip_rumble_gain = 0.4;
+            c.grip_impact_gain = 1.2;
             c.grip_attack = 1.0;
             c.grip_release = 1.0;
-            c.rpm_pulse_hz = 6.5;
-            c.rpm_start_ratio = 0.91;
-            c.rpm_full_ratio = 0.955;
-            c.grip_rumble_gain = 0.25;
-            c.grip_impact_gain = 1.2;
+            c.grip_slip_deadzone = 1.0;
+            c.grip_slip_full = 8.0;
+            c.grip_slip_gain = 0.7;
         }
         Preset::DriftGravel => {
-            // Strong side-to-side slide feedback, lively wheelspin, moderate grass, dense impacts.
-            c.drift_side_balance = 0.90;
-            c.grip_slip_gain = 0.95;
-            c.grip_slip_full = 14.0;
+            // config.drift.json: wide slip range, strong side-to-side drift,
+            // boosted RT/grip ceilings and firmer shift kick.
+            // Fields changed in Config::default() are pinned to their old preset values.
+            c.rt_slip_full = 30.0;
+            c.rpm_start_ratio = 0.86;
+            c.rpm_full_ratio = 0.95;
+            c.rpm_rt_max = 30;
+            c.rpm_pulse_hz = 0.0;
+            c.shift_pulse_strength = 100;
+            c.shift_pulse_ms = 80;
+            c.rt_max = 120;
+            c.rt_min_active = 8;
+            c.rt_gamma = 0.7;
+            c.rt_release = 1.0;
+            c.drift_side_balance = 0.9;
             c.grip_max = 225;
-            c.rt_max = 100;
-            c.rt_slip_full = 9.0;
-            c.rt_gamma = 1.2;
-            c.grip_rumble_gain = 0.32;
-            c.grip_impact_gain = 1.25;
+            c.grip_gamma = 0.85;
+            c.grip_rumble_gain = 0.3;
+            c.grip_slip_deadzone = 2.0;
+            c.grip_slip_full = 35.0;
+            c.grip_slip_gain = 0.95;
         }
         Preset::SmoothComfort => {
-            // Gentle long-trip profile with lower ceilings and softer release tails.
-            c.lt_max = 70;
-            c.rt_max = 60;
-            c.rpm_rt_max = 40;
-            c.grip_max = 155;
-            c.crash_grip_max = 180;
-            c.grip_rumble_gain = 0.18;
+            // config.comfort.json: lower ceilings, redline/shift pulse off,
+            // softer LT envelope and impacts, moderate road rumble.
+            // Fields changed in Config::default() are pinned to their old preset values.
+            c.lt_slip_full = 6.0;
+            c.rt_slip_full = 18.0;
+            c.rpm_enabled = false;
+            c.rpm_start_ratio = 0.86;
+            c.rpm_full_ratio = 0.95;
+            c.rpm_rt_max = 55;
+            c.rpm_pulse_hz = 0.0;
+            c.shift_pulse_enabled = false;
+            c.shift_pulse_strength = 75;
+            c.shift_pulse_ms = 80;
+            c.crash_grip_max = 170;
+            c.lt_max = 65;
+            c.rt_max = 55;
+            c.rt_min_active = 8;
+            c.rt_gamma = 1.0;
+            c.rt_release = 1.0;
+            c.lt_attack = 0.5;
             c.lt_release = 0.22;
+            c.lt_slew_up = 28.0;
+            c.lt_abs_pulse_hz = 0.0;
+            c.grip_max = 140;
+            c.grip_rumble_gain = 0.4;
+            c.grip_impact_gain = 1.0;
             c.grip_release = 0.14;
+            c.grip_slip_full = 25.0;
         }
     }
     c.sanitized()
@@ -1403,11 +1472,101 @@ fn tuning_only(config: &Config) -> Config {
     c
 }
 
+/// Field-wise comparison with a small tolerance for `f32` values, so JSON
+/// round-trips / rounding noise (0.36 -> 0.35999998, 1.3 -> 1.3000001) still
+/// detect the active preset. Non-float fields are compared exactly.
+fn tuning_approx_eq(a: &Config, b: &Config, eps: f32) -> bool {
+    let close = |x: f32, y: f32| (x - y).abs() <= eps;
+    a.bind_addr == b.bind_addr
+        && a.send_rate_hz == b.send_rate_hz
+        && close(a.brake_deadzone, b.brake_deadzone)
+        && close(a.throttle_deadzone, b.throttle_deadzone)
+        && close(a.slip_deadzone, b.slip_deadzone)
+        && close(a.lt_slip_full, b.lt_slip_full)
+        && close(a.rt_slip_full, b.rt_slip_full)
+        && a.rpm_enabled == b.rpm_enabled
+        && close(a.rpm_start_ratio, b.rpm_start_ratio)
+        && close(a.rpm_full_ratio, b.rpm_full_ratio)
+        && a.rpm_rt_max == b.rpm_rt_max
+        && close(a.rpm_pulse_hz, b.rpm_pulse_hz)
+        && close(a.rpm_pulse_depth, b.rpm_pulse_depth)
+        && a.rpm_pulse_shape == b.rpm_pulse_shape
+        && close(a.rpm_pulse_duty, b.rpm_pulse_duty)
+        && a.shift_pulse_enabled == b.shift_pulse_enabled
+        && a.shift_pulse_strength == b.shift_pulse_strength
+        && a.shift_pulse_ms == b.shift_pulse_ms
+        && a.top_speed_enabled == b.top_speed_enabled
+        && close(a.top_speed_start_kmh, b.top_speed_start_kmh)
+        && close(a.top_speed_full_kmh, b.top_speed_full_kmh)
+        && a.top_speed_gain == b.top_speed_gain
+        && a.top_speed_target == b.top_speed_target
+        && a.top_speed_limiter_boost == b.top_speed_limiter_boost
+        && a.crash_enabled == b.crash_enabled
+        && close(a.crash_accel_threshold, b.crash_accel_threshold)
+        && close(a.crash_accel_full, b.crash_accel_full)
+        && a.crash_grip_max == b.crash_grip_max
+        && a.crash_hold_ms == b.crash_hold_ms
+        && a.crash_decay_ms == b.crash_decay_ms
+        && close(a.crash_impact_threshold, b.crash_impact_threshold)
+        && close(a.crash_side_balance, b.crash_side_balance)
+        && a.lt_enabled == b.lt_enabled
+        && a.rt_slip_enabled == b.rt_slip_enabled
+        && a.lt_max == b.lt_max
+        && a.rt_max == b.rt_max
+        && a.lt_min_active == b.lt_min_active
+        && close(a.lt_gamma, b.lt_gamma)
+        && close(a.lt_attack, b.lt_attack)
+        && close(a.lt_release, b.lt_release)
+        && close(a.lt_slew_up, b.lt_slew_up)
+        && close(a.lt_abs_pulse_hz, b.lt_abs_pulse_hz)
+        && close(a.lt_abs_pulse_depth, b.lt_abs_pulse_depth)
+        && a.lt_abs_pulse_shape == b.lt_abs_pulse_shape
+        && close(a.lt_abs_pulse_duty, b.lt_abs_pulse_duty)
+        && a.rt_min_active == b.rt_min_active
+        && close(a.rt_gamma, b.rt_gamma)
+        && close(a.rt_attack, b.rt_attack)
+        && close(a.rt_release, b.rt_release)
+        && close(a.rt_slew_up, b.rt_slew_up)
+        && a.rumble_enabled == b.rumble_enabled
+        && a.impact_enabled == b.impact_enabled
+        && a.drift_enabled == b.drift_enabled
+        && close(a.rumble_min_speed_kmh, b.rumble_min_speed_kmh)
+        && close(a.drift_side_balance, b.drift_side_balance)
+        && a.spawn_ignore_ms == b.spawn_ignore_ms
+        && a.grip_max == b.grip_max
+        && a.grip_min_active == b.grip_min_active
+        && close(a.grip_gamma, b.grip_gamma)
+        && close(a.grip_deadzone, b.grip_deadzone)
+        && close(a.grip_gain, b.grip_gain)
+        && close(a.grip_rumble_gain, b.grip_rumble_gain)
+        && close(a.grip_impact_gain, b.grip_impact_gain)
+        && close(a.impact_full_m, b.impact_full_m)
+        && close(a.grip_attack, b.grip_attack)
+        && close(a.grip_release, b.grip_release)
+        && close(a.grip_slip_deadzone, b.grip_slip_deadzone)
+        && close(a.grip_slip_full, b.grip_slip_full)
+        && close(a.grip_slip_gain, b.grip_slip_gain)
+        && a.watchdog_ms == b.watchdog_ms
+        && a.keepalive_ms == b.keepalive_ms
+        && a.hid_min_delta == b.hid_min_delta
+        && a.log_file == b.log_file
+        && a.vid == b.vid
+        && a.pid == b.pid
+        && a.report_id == b.report_id
+        && a.with_checksum == b.with_checksum
+        && a.ui_theme == b.ui_theme
+        && a.ui_font == b.ui_font
+        && a.ui_lang == b.ui_lang
+        && a.ui_scale_percent == b.ui_scale_percent
+        && a.ui_animations == b.ui_animations
+}
+
 fn detect_preset(config: &Config) -> Option<Preset> {
     let current = tuning_only(&config.clone().sanitized());
-    PRESETS
-        .into_iter()
-        .find(|preset| tuning_only(&preset_config(config, *preset)) == current)
+    PRESETS.into_iter().find(|preset| {
+        let candidate = tuning_only(&preset_config(config, *preset));
+        tuning_approx_eq(&candidate, &current, 1e-4)
+    })
 }
 
 fn validate_bind_addr(text: &str, lang: Lang) -> Result<String, String> {
@@ -1532,10 +1691,26 @@ impl Tab {
     }
 }
 
+/// In-flight "Apply address" request: the working `config.bind_addr` is only
+/// replaced after the worker confirms the new socket is really bound.
+struct PendingBind {
+    addr: String,
+    baseline_error: Option<String>,
+    baseline_last_error: Option<String>,
+    since: Instant,
+}
+
+fn backup_config_path() -> std::path::PathBuf {
+    let mut path = config_path();
+    path.set_file_name("config.json.bak");
+    path
+}
+
 struct GuiApp {
     runtime: RuntimeHandle,
     config: Config,
     snapshot: RuntimeSnapshot,
+    seen_config_rev: u64,
 
     tab: Tab,
     tab_started: f64,
@@ -1549,14 +1724,18 @@ struct GuiApp {
 
     logs: Vec<String>,
     last_log_poll: Instant,
+    seen_log_revision: u64,
     pause_scroll: bool,
     log_filter: LogFilter,
 
     bind_draft: String,
     bind_draft_error: Option<String>,
+    pending_bind: Option<PendingBind>,
     vid_draft: String,
     pid_draft: String,
     hid_draft_error: Option<String>,
+
+    previous_preset_config: Option<Config>,
 
     applied_theme: String,
     applied_font: String,
@@ -1595,6 +1774,7 @@ impl GuiApp {
             applied_theme: config.ui_theme.clone(),
             applied_font: config.ui_font.clone(),
             applied_scale: config.ui_scale_percent,
+            seen_config_rev: snapshot.config_rev,
             runtime,
             config,
             snapshot,
@@ -1608,10 +1788,13 @@ impl GuiApp {
             config_pending_since: None,
             logs: Vec::new(),
             last_log_poll: Instant::now() - Duration::from_secs(10),
+            seen_log_revision: u64::MAX,
             pause_scroll: false,
             log_filter: LogFilter::All,
             bind_draft_error: None,
+            pending_bind: None,
             hid_draft_error: None,
+            previous_preset_config: None,
             toast: None,
             finalized: false,
         }
@@ -1659,7 +1842,11 @@ impl GuiApp {
 
     fn send_config_now(&mut self) {
         self.config_pending_since = None;
-        let clean = self.config.clone().sanitized();
+        let mut clean = self.config.clone().sanitized();
+        // Keep an in-flight address request attached to live slider edits.
+        if let Some(pending) = &self.pending_bind {
+            clean.bind_addr = pending.addr.clone();
+        }
         self.runtime.apply_config(clean);
     }
 
@@ -1670,7 +1857,9 @@ impl GuiApp {
         match config::save(&config_path(), &clean) {
             Ok(()) => {
                 self.config = clean.clone();
-                self.runtime.apply_config(clean);
+                // Notify the worker about our own write so its watcher does not
+                // treat the fresh file as an external edit.
+                self.runtime.config_saved(clean);
                 self.config_pending_since = None;
                 vader5_fh6_haptics::log_info!(
                     "[config] config.json сохранён из GUI: {}",
@@ -1685,20 +1874,26 @@ impl GuiApp {
         }
     }
 
+    fn use_loaded_config(&mut self, loaded: Config) {
+        self.config = loaded.sanitized();
+        self.bind_draft = self.config.bind_addr.clone();
+        self.vid_draft = format!("{:04X}", self.config.vid);
+        self.pid_draft = format!("{:04X}", self.config.pid);
+        self.bind_draft_error = None;
+        self.hid_draft_error = None;
+        self.pending_bind = None;
+        self.slider_edit = None;
+        self.config_pending_since = None;
+        self.config_dirty = false;
+    }
+
     fn reload_config_from_file(&mut self) {
         let lang = self.lang();
         let s = S::get(lang);
         match config::load(&config_path()) {
             Ok(loaded) => {
-                self.config = loaded;
-                self.bind_draft = self.config.bind_addr.clone();
-                self.vid_draft = format!("{:04X}", self.config.vid);
-                self.pid_draft = format!("{:04X}", self.config.pid);
-                self.bind_draft_error = None;
-                self.hid_draft_error = None;
-                self.slider_edit = None;
+                self.use_loaded_config(loaded);
                 self.runtime.apply_config(self.config.clone());
-                self.config_pending_since = None;
                 self.set_toast(s.toast_reloaded);
                 vader5_fh6_haptics::log_info!("[config] config.json перечитан из GUI");
             }
@@ -1709,10 +1904,74 @@ impl GuiApp {
         }
     }
 
+    /// Picks up a config the worker re-read from disk (external editor).
+    fn sync_from_snapshot(&mut self) {
+        if self.snapshot.config_rev == self.seen_config_rev {
+            return;
+        }
+        self.seen_config_rev = self.snapshot.config_rev;
+        if let Some(cfg) = self.snapshot.synced_config.clone() {
+            self.use_loaded_config(cfg);
+            self.previous_preset_config = None;
+            vader5_fh6_haptics::log_info!("[config] конфиг обновлён из файла (внешние изменения)");
+        }
+    }
+
+    /// Confirms or rejects an in-flight "Apply address" request from snapshots.
+    fn process_pending_bind(&mut self) {
+        let Some(pending) = self.pending_bind.as_ref() else {
+            return;
+        };
+        let addr = pending.addr.clone();
+        let snap = &self.snapshot;
+        let confirmed = snap.bind_error.is_none()
+            && snap.bind_addr == addr
+            && snap.bound_addr.as_deref() == Some(addr.as_str());
+        if confirmed {
+            self.pending_bind = None;
+            self.config.bind_addr = addr.clone();
+            self.bind_draft = addr;
+            self.bind_draft_error = None;
+            let s = S::get(self.lang());
+            self.set_toast(s.toast_addr_applied);
+            return;
+        }
+        let failed = snap.bind_error.is_some()
+            && snap.bind_addr != addr
+            && (snap.bind_error != pending.baseline_error
+                || snap.last_error != pending.baseline_last_error);
+        let timed_out = pending.since.elapsed() >= Duration::from_secs(3);
+        if failed || timed_out {
+            // Keep the working bind_addr and the user's draft text for correction.
+            self.pending_bind = None;
+        }
+    }
+
+    fn remember_for_undo(&mut self) {
+        let previous = self.config.clone().sanitized();
+        let bak = backup_config_path();
+        match config::save(&bak, &previous) {
+            Ok(()) => vader5_fh6_haptics::log_info!(
+                "[config] резервная копия сохранена: {}",
+                bak.display()
+            ),
+            Err(e) => vader5_fh6_haptics::log_warn!(
+                "[config] не удалось сохранить {}: {e}",
+                bak.display()
+            ),
+        }
+        self.previous_preset_config = Some(previous);
+    }
+
     fn apply_preset(&mut self, preset: Preset) {
         let lang = self.lang();
         let s = S::get(lang);
-        self.config = preset_config(&self.config, preset);
+        let current = self.config.clone().sanitized();
+        let next = preset_config(&current, preset);
+        if next != current {
+            self.remember_for_undo();
+        }
+        self.config = next;
         self.send_config_now();
         let label = preset_label(s, preset);
         self.set_toast(s.preset_toast(label));
@@ -1721,7 +1980,12 @@ impl GuiApp {
     fn reset_to_default_preset(&mut self) {
         let lang = self.lang();
         let s = S::get(lang);
-        self.config = preset_config(&self.config, Preset::Default);
+        let current = self.config.clone().sanitized();
+        let next = preset_config(&current, Preset::Default);
+        if next != current {
+            self.remember_for_undo();
+        }
+        self.config = next;
         self.send_config_now();
         self.set_toast(s.toast_reset);
     }
@@ -1735,15 +1999,39 @@ impl GuiApp {
         next.ui_lang = self.config.ui_lang.clone();
         next.ui_scale_percent = self.config.ui_scale_percent;
         next.ui_animations = self.config.ui_animations;
-        self.config = next.sanitized();
+        let next = next.sanitized();
+        if next != self.config.clone().sanitized() {
+            self.remember_for_undo();
+        }
+        self.config = next;
         self.bind_draft = self.config.bind_addr.clone();
         self.vid_draft = format!("{:04X}", self.config.vid);
         self.pid_draft = format!("{:04X}", self.config.pid);
         self.bind_draft_error = None;
         self.hid_draft_error = None;
+        self.pending_bind = None;
         self.slider_edit = None;
+        self.config_dirty = false;
         self.send_config_now();
         self.set_toast(s.toast_reset);
+    }
+
+    fn undo_preset_change(&mut self) {
+        let Some(previous) = self.previous_preset_config.take() else {
+            return;
+        };
+        let s = S::get(self.lang());
+        self.config = previous.sanitized();
+        self.bind_draft = self.config.bind_addr.clone();
+        self.vid_draft = format!("{:04X}", self.config.vid);
+        self.pid_draft = format!("{:04X}", self.config.pid);
+        self.bind_draft_error = None;
+        self.hid_draft_error = None;
+        self.pending_bind = None;
+        self.slider_edit = None;
+        self.config_dirty = false;
+        self.send_config_now();
+        self.set_toast(s.toast_undo);
     }
 
     fn finalize(&mut self) {
@@ -1751,14 +2039,30 @@ impl GuiApp {
             return;
         }
         self.finalized = true;
+        // Pick up a config the worker re-read from disk just before exit.
+        self.snapshot = self.runtime.snapshot();
+        self.sync_from_snapshot();
         // Stop the worker (sends 0,0,0,0 and saves its config), then save the
         // latest GUI config as the final word.
         self.runtime.shutdown();
         let clean = self.config.clone().sanitized();
-        if let Err(e) = config::save(&config_path(), &clean) {
-            vader5_fh6_haptics::log_error!(
-                "[exit] не удалось сохранить config.json при выходе: {e}"
-            );
+        let path = config_path();
+        // The worker already saved its copy; skip a redundant rewrite when the
+        // file on disk already matches the final GUI config.
+        let already_saved = config::load(&path)
+            .map(|saved| saved == clean)
+            .unwrap_or(false);
+        if !already_saved {
+            match config::save_on_exit(&path, &clean) {
+                Ok(true) => {}
+                Ok(false) => vader5_fh6_haptics::log_warn!(
+                    "[exit] {} не читается (ошибка в JSON?), файл не перезаписан",
+                    path.display()
+                ),
+                Err(e) => vader5_fh6_haptics::log_error!(
+                    "[exit] не удалось сохранить config.json при выходе: {e}"
+                ),
+            }
         }
     }
 }
@@ -2651,7 +2955,7 @@ impl GuiApp {
                 });
                 ui.add_space(10.0);
 
-                // Presets row: five equal pill buttons, no cramped wrapping.
+                // Presets row: four presets + Reset + Undo, equal pill widths.
                 ui.label(
                     RichText::new(s.presets_title)
                         .size(12.0)
@@ -2660,7 +2964,8 @@ impl GuiApp {
                 );
                 ui.add_space(4.0);
                 let preset_gap = 8.0;
-                let preset_count = PRESETS.len() + 1;
+                let preset_count = PRESETS.len() + 2;
+                let can_undo = self.previous_preset_config.is_some();
                 let pw = (ui.available_width() - preset_gap * (preset_count as f32 - 1.0))
                     / preset_count as f32;
                 ui.horizontal(|ui| {
@@ -2685,6 +2990,11 @@ impl GuiApp {
                         .clicked()
                     {
                         self.reset_to_default_preset();
+                    }
+                    if chip_button_sized(ui, pal, s.preset_undo, Some(pw), false, false, can_undo)
+                        .clicked()
+                    {
+                        self.undo_preset_change();
                     }
                 });
             });
@@ -3027,6 +3337,54 @@ impl GuiApp {
                         1,
                         s.unit_hz,
                     );
+                    let lt_shape = ed.cfg.lt_abs_pulse_shape.clone();
+                    ui.label(
+                        RichText::new(s.pulse_shape_label)
+                            .size(14.0)
+                            .family(semibold_family())
+                            .color(pal.text),
+                    );
+                    if let Some(pick) = segmented_control(
+                        ui,
+                        pal,
+                        "lt_abs_pulse_shape",
+                        &[
+                            ("sine", s.pulse_shape_smooth),
+                            ("square", s.pulse_shape_punch),
+                        ],
+                        &lt_shape,
+                    ) {
+                        ed.cfg.lt_abs_pulse_shape = pick.to_string();
+                        ed.mark();
+                    }
+                    ui.label(
+                        RichText::new(s.pulse_shape_hint)
+                            .size(12.0)
+                            .color(pal.text_dim),
+                    );
+                    ui.add_space(8.0);
+                    ed.percent(
+                        ui,
+                        pal,
+                        "lt_abs_pulse_depth",
+                        s.par_pulse_depth_t,
+                        s.par_pulse_depth_d,
+                        |c| &mut c.lt_abs_pulse_depth,
+                        0.0..=100.0,
+                        5.0,
+                    );
+                    if ed.cfg.lt_abs_pulse_shape == "square" {
+                        ed.percent(
+                            ui,
+                            pal,
+                            "lt_abs_pulse_duty",
+                            s.par_pulse_duty_t,
+                            s.par_pulse_duty_d,
+                            |c| &mut c.lt_abs_pulse_duty,
+                            10.0..=90.0,
+                            5.0,
+                        );
+                    }
                 });
 
                 // 4. Wheelspin
@@ -3076,7 +3434,7 @@ impl GuiApp {
                             s.par_rt_slip_full_t,
                             s.par_rt_slip_full_d,
                             |c| &mut c.rt_slip_full,
-                            0.5..=25.0,
+                            0.5..=50.0,
                             0.1,
                             1,
                             "",
@@ -3146,6 +3504,54 @@ impl GuiApp {
                         1,
                         s.unit_hz,
                     );
+                    let rpm_shape = ed.cfg.rpm_pulse_shape.clone();
+                    ui.label(
+                        RichText::new(s.pulse_shape_label)
+                            .size(14.0)
+                            .family(semibold_family())
+                            .color(pal.text),
+                    );
+                    if let Some(pick) = segmented_control(
+                        ui,
+                        pal,
+                        "rpm_pulse_shape",
+                        &[
+                            ("sine", s.pulse_shape_smooth),
+                            ("square", s.pulse_shape_punch),
+                        ],
+                        &rpm_shape,
+                    ) {
+                        ed.cfg.rpm_pulse_shape = pick.to_string();
+                        ed.mark();
+                    }
+                    ui.label(
+                        RichText::new(s.pulse_shape_hint)
+                            .size(12.0)
+                            .color(pal.text_dim),
+                    );
+                    ui.add_space(8.0);
+                    ed.percent(
+                        ui,
+                        pal,
+                        "rpm_pulse_depth",
+                        s.par_pulse_depth_t,
+                        s.par_pulse_depth_d,
+                        |c| &mut c.rpm_pulse_depth,
+                        0.0..=100.0,
+                        5.0,
+                    );
+                    if ed.cfg.rpm_pulse_shape == "square" {
+                        ed.percent(
+                            ui,
+                            pal,
+                            "rpm_pulse_duty",
+                            s.par_pulse_duty_t,
+                            s.par_pulse_duty_d,
+                            |c| &mut c.rpm_pulse_duty,
+                            10.0..=90.0,
+                            5.0,
+                        );
+                    }
                     ed.toggle(
                         ui,
                         pal,
@@ -3408,7 +3814,7 @@ impl GuiApp {
                             s.par_slip_full_t,
                             s.par_slip_full_d,
                             |c| &mut c.grip_slip_full,
-                            1.0..=30.0,
+                            1.0..=50.0,
                             0.1,
                             1,
                             "",
@@ -3548,8 +3954,12 @@ impl GuiApp {
 
 impl GuiApp {
     fn debug_tab(&mut self, ui: &mut Ui, pal: &Palette, s: &S) {
-        if self.last_log_poll.elapsed() >= Duration::from_millis(120) {
+        let log_rev = logging::ring_revision();
+        if self.last_log_poll.elapsed() >= Duration::from_millis(120)
+            && log_rev != self.seen_log_revision
+        {
             self.logs = logging::ring_lines();
+            self.seen_log_revision = log_rev;
             self.last_log_poll = Instant::now();
         }
         let snap = self.snapshot.clone();
@@ -3666,6 +4076,7 @@ impl GuiApp {
                     if chip_button(ui, pal, s.dbg_clear, false, false, true).clicked() {
                         logging::clear_ring();
                         self.logs.clear();
+                        self.seen_log_revision = logging::ring_revision();
                         self.set_toast(s.toast_log_cleared);
                     }
                     let mock_label = if snap.mock_active {
@@ -3867,11 +4278,32 @@ impl GuiApp {
                         if chip_button(ui, pal, s.btn_apply_addr, true, false, true).clicked() {
                             match validate_bind_addr(&self.bind_draft, lang) {
                                 Ok(addr) => {
-                                    self.config.bind_addr = addr.clone();
-                                    self.bind_draft = addr;
+                                    self.bind_draft = addr.clone();
                                     self.bind_draft_error = None;
-                                    self.send_config_now();
-                                    self.set_toast(s.toast_addr_applied);
+                                    if addr == self.config.bind_addr {
+                                        // Same address: confirm only if the socket is really bound.
+                                        if self.snapshot.bind_error.is_none()
+                                            && self.snapshot.bind_addr == addr
+                                            && self.snapshot.bound_addr.as_deref()
+                                                == Some(addr.as_str())
+                                        {
+                                            self.set_toast(s.toast_addr_applied);
+                                        }
+                                    } else {
+                                        // Send the candidate without replacing the working
+                                        // bind_addr until the worker confirms the new socket.
+                                        let mut candidate = self.config.clone().sanitized();
+                                        candidate.bind_addr = addr.clone();
+                                        self.runtime.apply_config(candidate);
+                                        self.config_dirty = false;
+                                        self.config_pending_since = None;
+                                        self.pending_bind = Some(PendingBind {
+                                            addr,
+                                            baseline_error: self.snapshot.bind_error.clone(),
+                                            baseline_last_error: self.snapshot.last_error.clone(),
+                                            since: Instant::now(),
+                                        });
+                                    }
                                 }
                                 Err(e) => {
                                     self.bind_draft_error = Some(e);
@@ -4123,6 +4555,8 @@ impl eframe::App for GuiApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.snapshot = self.runtime.snapshot();
+        self.sync_from_snapshot();
+        self.process_pending_bind();
         self.apply_prefs_if_needed(&ctx);
         let pal = self.palette();
         let mut lang = self.lang();
@@ -4270,27 +4704,41 @@ mod tests {
     #[test]
     fn default_preset_matches_calibrated_config_defaults() {
         let c = Config::default();
-        // Calibrated Default / «Основной» preset from live FH6 logs.
+        // Default / «Основной» preset with new RT tuning and pulse shaping.
+        assert_eq!(c.lt_slip_full, 4.0);
+        assert_eq!(c.rt_slip_full, 18.0);
         assert_eq!(c.lt_max, 95);
-        assert_eq!(c.lt_attack, 0.50);
-        assert_eq!(c.lt_release, 0.28);
-        assert_eq!(c.lt_slew_up, 28.0);
-        assert_eq!(c.lt_abs_pulse_hz, 10.0);
-        assert_eq!(c.rt_max, 80);
+        assert_eq!(c.lt_gamma, 1.0);
+        assert_eq!(c.lt_attack, 1.0);
+        assert_eq!(c.lt_release, 0.8);
+        assert_eq!(c.lt_slew_up, 255.0);
+        assert_eq!(c.lt_abs_pulse_hz, 7.5);
+        assert_eq!(c.lt_abs_pulse_depth, 0.35);
+        assert_eq!(c.lt_abs_pulse_shape, "sine");
+        assert_eq!(c.lt_abs_pulse_duty, 0.50);
+        assert_eq!(c.rt_max, 140);
+        assert_eq!(c.rt_min_active, 16);
+        assert_eq!(c.rt_gamma, 1.6);
         assert_eq!(c.rt_attack, 1.0);
-        assert_eq!(c.rt_release, 1.0);
+        assert_eq!(c.rt_release, 0.8);
         assert_eq!(c.rt_slew_up, 255.0);
         assert!(c.rpm_enabled);
-        assert_eq!(c.rpm_start_ratio, 0.86);
-        assert_eq!(c.rpm_full_ratio, 0.95);
-        assert_eq!(c.rpm_rt_max, 55);
-        assert_eq!(c.rpm_pulse_hz, 0.0);
+        assert_eq!(c.rpm_start_ratio, 0.92);
+        assert_eq!(c.rpm_full_ratio, 0.97);
+        assert_eq!(c.rpm_rt_max, 75);
+        assert_eq!(c.rpm_pulse_hz, 7.5);
+        assert_eq!(c.rpm_pulse_depth, 0.35);
+        assert_eq!(c.rpm_pulse_shape, "sine");
+        assert_eq!(c.rpm_pulse_duty, 0.50);
+        assert!(c.shift_pulse_enabled);
+        assert_eq!(c.shift_pulse_strength, 140);
+        assert_eq!(c.shift_pulse_ms, 65);
         assert_eq!(c.grip_max, 210);
         assert_eq!(c.grip_min_active, 22);
         assert_eq!(c.grip_gamma, 1.2);
         assert_eq!(c.grip_deadzone, 0.04);
         assert_eq!(c.grip_gain, 1.1);
-        assert_eq!(c.grip_rumble_gain, 0.25);
+        assert_eq!(c.grip_rumble_gain, 0.5);
         assert_eq!(c.grip_impact_gain, 1.1);
         assert_eq!(c.impact_full_m, 0.055);
         assert_eq!(c.grip_attack, 0.36);
@@ -4344,7 +4792,23 @@ mod tests {
             assert_eq!(detect_preset(&c), Some(preset));
         }
 
+        // Dry Track / Сухой спорт (config.sport.json).
         let dry = preset_config(&base, Preset::DryTrack);
+        assert_eq!(dry.slip_deadzone, 0.9);
+        assert_eq!(dry.lt_slip_full, 4.0);
+        assert_eq!(dry.rt_slip_full, 6.0);
+        assert!(dry.rpm_enabled);
+        assert_eq!(dry.rpm_start_ratio, 0.9);
+        assert_eq!(dry.rpm_full_ratio, 0.95);
+        assert_eq!(dry.rpm_rt_max, 45);
+        assert_eq!(dry.rpm_pulse_hz, 6.5);
+        assert!(dry.shift_pulse_enabled);
+        assert_eq!(dry.shift_pulse_strength, 90);
+        assert_eq!(dry.shift_pulse_ms, 70);
+        assert_eq!(dry.lt_max, 110);
+        assert_eq!(dry.rt_max, 90);
+        assert_eq!(dry.rt_min_active, 8);
+        assert_eq!(dry.rt_gamma, 1.0);
         assert_eq!(dry.lt_attack, 1.0);
         assert_eq!(dry.lt_release, 1.0);
         assert_eq!(dry.lt_slew_up, 255.0);
@@ -4352,34 +4816,241 @@ mod tests {
         assert_eq!(dry.rt_attack, 1.0);
         assert_eq!(dry.rt_release, 1.0);
         assert_eq!(dry.rt_slew_up, 255.0);
+        assert_eq!(dry.drift_side_balance, 0.8);
+        assert_eq!(dry.grip_rumble_gain, 0.4);
+        assert_eq!(dry.grip_impact_gain, 1.2);
         assert_eq!(dry.grip_attack, 1.0);
         assert_eq!(dry.grip_release, 1.0);
-        assert_eq!(dry.rpm_pulse_hz, 6.5);
-        assert_eq!(dry.rpm_start_ratio, 0.91);
-        assert_eq!(dry.rpm_full_ratio, 0.955);
-        assert_eq!(dry.grip_rumble_gain, 0.25);
-        assert_eq!(dry.grip_impact_gain, 1.2);
+        assert_eq!(dry.grip_slip_deadzone, 1.0);
+        assert_eq!(dry.grip_slip_full, 8.0);
+        assert_eq!(dry.grip_slip_gain, 0.7);
 
+        // Drift & Gravel / Дрифт и гравий (config.drift.json).
         let drift = preset_config(&base, Preset::DriftGravel);
-        assert_eq!(drift.drift_side_balance, 0.90);
-        assert_eq!(drift.grip_slip_gain, 0.95);
-        assert_eq!(drift.grip_slip_full, 14.0);
+        assert_eq!(drift.rt_slip_full, 30.0);
+        assert_eq!(drift.rpm_start_ratio, 0.86);
+        assert_eq!(drift.rpm_full_ratio, 0.95);
+        assert_eq!(drift.rpm_rt_max, 30);
+        assert_eq!(drift.rpm_pulse_hz, 0.0);
+        assert_eq!(drift.shift_pulse_strength, 100);
+        assert_eq!(drift.shift_pulse_ms, 80);
+        assert_eq!(drift.rt_max, 120);
+        assert_eq!(drift.rt_min_active, 8);
+        assert_eq!(drift.rt_gamma, 0.7);
+        assert_eq!(drift.rt_release, 1.0);
+        assert_eq!(drift.drift_side_balance, 0.9);
         assert_eq!(drift.grip_max, 225);
-        assert_eq!(drift.rt_max, 100);
-        assert_eq!(drift.rt_slip_full, 9.0);
-        assert_eq!(drift.rt_gamma, 1.2);
-        assert_eq!(drift.grip_rumble_gain, 0.32);
-        assert!(drift.grip_impact_gain > 1.1);
+        assert_eq!(drift.grip_gamma, 0.85);
+        assert_eq!(drift.grip_rumble_gain, 0.3);
+        assert_eq!(drift.grip_slip_deadzone, 2.0);
+        assert_eq!(drift.grip_slip_full, 35.0);
+        assert_eq!(drift.grip_slip_gain, 0.95);
 
+        // Smooth Comfort / Мягкий комфорт (config.comfort.json).
         let comfort = preset_config(&base, Preset::SmoothComfort);
-        assert_eq!(comfort.lt_max, 70);
-        assert_eq!(comfort.rt_max, 60);
-        assert_eq!(comfort.rpm_rt_max, 40);
-        assert_eq!(comfort.grip_max, 155);
-        assert_eq!(comfort.crash_grip_max, 180);
-        assert_eq!(comfort.grip_rumble_gain, 0.18);
+        assert_eq!(comfort.lt_slip_full, 6.0);
+        assert_eq!(comfort.rt_slip_full, 18.0);
+        assert!(!comfort.rpm_enabled);
+        assert_eq!(comfort.rpm_start_ratio, 0.86);
+        assert_eq!(comfort.rpm_full_ratio, 0.95);
+        assert_eq!(comfort.rpm_rt_max, 55);
+        assert_eq!(comfort.rpm_pulse_hz, 0.0);
+        assert!(!comfort.shift_pulse_enabled);
+        assert_eq!(comfort.shift_pulse_strength, 75);
+        assert_eq!(comfort.shift_pulse_ms, 80);
+        assert_eq!(comfort.crash_grip_max, 170);
+        assert_eq!(comfort.lt_max, 65);
+        assert_eq!(comfort.rt_max, 55);
+        assert_eq!(comfort.rt_min_active, 8);
+        assert_eq!(comfort.rt_gamma, 1.0);
+        assert_eq!(comfort.rt_release, 1.0);
+        assert_eq!(comfort.lt_attack, 0.5);
         assert_eq!(comfort.lt_release, 0.22);
+        assert_eq!(comfort.lt_slew_up, 28.0);
+        assert_eq!(comfort.lt_abs_pulse_hz, 0.0);
+        assert_eq!(comfort.grip_max, 140);
+        assert_eq!(comfort.grip_rumble_gain, 0.4);
+        assert_eq!(comfort.grip_impact_gain, 1.0);
         assert_eq!(comfort.grip_release, 0.14);
+        assert_eq!(comfort.grip_slip_full, 25.0);
+    }
+
+    #[test]
+    fn detect_preset_tolerates_f32_round_trip_noise() {
+        // Review example: JSON round-trip noise on float fields must not break detection.
+        let noisy_default = Config {
+            grip_attack: 0.35999998,
+            lt_gamma: 1.0000001,
+            rt_gamma: 1.6000001,
+            ..Config::default()
+        };
+        assert_eq!(detect_preset(&noisy_default), Some(Preset::Default));
+
+        const FLOAT_KEYS: [&str; 25] = [
+            "grip_attack",
+            "grip_release",
+            "grip_gamma",
+            "grip_gain",
+            "grip_rumble_gain",
+            "grip_impact_gain",
+            "grip_slip_deadzone",
+            "grip_slip_full",
+            "grip_slip_gain",
+            "lt_gamma",
+            "rt_gamma",
+            "lt_attack",
+            "lt_release",
+            "rt_attack",
+            "rt_release",
+            "lt_slip_full",
+            "rt_slip_full",
+            "lt_abs_pulse_hz",
+            "lt_abs_pulse_depth",
+            "lt_abs_pulse_duty",
+            "rpm_start_ratio",
+            "rpm_full_ratio",
+            "rpm_pulse_hz",
+            "rpm_pulse_depth",
+            "rpm_pulse_duty",
+        ];
+        for preset in PRESETS {
+            let config = preset_config(&Config::default(), preset);
+            let text = config.to_json_pretty().unwrap();
+            let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let obj = value.as_object_mut().unwrap();
+            for key in FLOAT_KEYS {
+                let Some(v) = obj.get(key).and_then(|v| v.as_f64()) else {
+                    continue;
+                };
+                let noisy = (v as f32) * (1.0 + 1e-7) - 2e-8;
+                obj.insert(key.to_string(), serde_json::json!(noisy));
+            }
+            let noisy = config::parse_str(&serde_json::to_string(&value).unwrap()).unwrap();
+            assert_eq!(
+                detect_preset(&noisy),
+                Some(preset),
+                "noisy JSON round-trip lost preset {preset:?}"
+            );
+            // Shape strings must also survive the JSON round-trip unchanged.
+            let clean = config::parse_str(&config.to_json_pretty().unwrap()).unwrap();
+            assert_eq!(
+                clean, config,
+                "plain JSON round-trip changed preset {preset:?}"
+            );
+            assert_eq!(clean.lt_abs_pulse_shape, config.lt_abs_pulse_shape);
+            assert_eq!(clean.rpm_pulse_shape, config.rpm_pulse_shape);
+        }
+    }
+
+    #[test]
+    fn pulse_fields_participate_in_preset_detection() {
+        let base = Config::default();
+        let cases = [
+            (
+                "lt_abs_pulse_depth",
+                Config {
+                    lt_abs_pulse_depth: 0.6,
+                    ..base.clone()
+                },
+            ),
+            (
+                "lt_abs_pulse_shape",
+                Config {
+                    lt_abs_pulse_shape: "square".to_string(),
+                    ..base.clone()
+                },
+            ),
+            (
+                "lt_abs_pulse_duty",
+                Config {
+                    lt_abs_pulse_duty: 0.7,
+                    ..base.clone()
+                },
+            ),
+            (
+                "rpm_pulse_depth",
+                Config {
+                    rpm_pulse_depth: 0.6,
+                    ..base.clone()
+                },
+            ),
+            (
+                "rpm_pulse_shape",
+                Config {
+                    rpm_pulse_shape: "square".to_string(),
+                    ..base.clone()
+                },
+            ),
+            (
+                "rpm_pulse_duty",
+                Config {
+                    rpm_pulse_duty: 0.7,
+                    ..base.clone()
+                },
+            ),
+        ];
+        for (name, cfg) in cases {
+            assert_eq!(
+                detect_preset(&cfg),
+                None,
+                "changing {name} must clear the Default preset highlight"
+            );
+        }
+    }
+
+    #[test]
+    fn slider_text_commit_keeps_exact_values_and_ignores_unchanged_text() {
+        let range = 0.0..=20.0;
+        let mut v = 7.2_f32;
+        assert!(!commit_slider_text(&mut v, "7.2", "7.2", &range));
+        assert_eq!(v, 7.2);
+        let mut v = 0.32_f32;
+        assert!(!commit_slider_text(&mut v, "0.32", "0.32", &range));
+        assert_eq!(v, 0.32);
+        // Really new text keeps the exact value instead of snapping to step=0.1.
+        assert!(commit_slider_text(&mut v, "0.321", "0.32", &range));
+        assert_eq!(v, 0.321);
+        // Out-of-range input is clamped to the slider range.
+        assert!(commit_slider_text(&mut v, "99", "0.321", &range));
+        assert_eq!(v, 20.0);
+        assert!(commit_slider_text(&mut v, "-5", "20.0", &range));
+        assert_eq!(v, 0.0);
+        assert!(!commit_slider_text(&mut v, "NaN", "0.0", &range));
+        assert_eq!(v, 0.0);
+    }
+
+    #[test]
+    fn localize_error_translates_known_errors_for_english_only() {
+        use crate::i18n::localize_error;
+        let ru = "не удалось занять UDP 127.0.0.1:20440: Address already in use. Возможно, порт уже занят другим экземпляром утилиты";
+        assert_eq!(localize_error(ru, Lang::Ru), ru);
+        assert_eq!(
+            localize_error(ru, Lang::En),
+            "could not bind UDP 127.0.0.1:20440: Address already in use. The port may already be in use by another instance of the utility"
+        );
+        let json = r"некорректный JSON: expected value at line 1 column 3 в C:\game\config.json";
+        assert_eq!(
+            localize_error(json, Lang::En),
+            r"invalid JSON: expected value at line 1 column 3 in C:\game\config.json"
+        );
+        assert_eq!(
+            localize_error(
+                r"не удалось записать C:\game\config.json: Access is denied. (os error 5)",
+                Lang::En
+            ),
+            r"could not write C:\game\config.json: Access is denied. (os error 5)"
+        );
+        assert_eq!(
+            localize_error(
+                r"C:\game\config.json удалён или недоступен; оставляю прежний конфиг",
+                Lang::En
+            ),
+            r"C:\game\config.json was removed or is unavailable; keeping the previous config"
+        );
+        assert_eq!(
+            S::get(Lang::En).fmt_socket(ru),
+            "Socket: could not bind UDP 127.0.0.1:20440: Address already in use. The port may already be in use by another instance of the utility"
+        );
     }
 
     #[test]
@@ -4397,7 +5068,7 @@ mod tests {
 
     #[test]
     fn about_metadata_matches_cargo_manifest_and_release_files() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.0-beta.1");
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.0-beta");
         assert_eq!(env!("CARGO_PKG_LICENSE"), "MIT");
         assert!(env!("CARGO_PKG_AUTHORS").contains("anquopen"));
         assert_eq!(
@@ -4409,8 +5080,8 @@ mod tests {
         let en = S::get(Lang::En);
         assert_eq!(ru.about_title, "О программе");
         assert_eq!(en.about_title, "About");
-        assert_eq!(ru.about_version(), "Бета 0.1 (v0.1.0-beta.1)");
-        assert_eq!(en.about_version(), "Beta 0.1 (v0.1.0-beta.1)");
+        assert_eq!(ru.about_version(), "Бета 0.2 (v0.2.0-beta)");
+        assert_eq!(en.about_version(), "Beta 0.2 (v0.2.0-beta)");
         assert_eq!(ABOUT_AUTHOR, "anquopen");
         assert_eq!(
             ABOUT_GITHUB_URL,
@@ -4429,8 +5100,13 @@ mod tests {
         let third = include_str!("../THIRD_PARTY_LICENSES.md");
         for needle in [
             "Google Sans",
+            "2025 The Google Sans Project Authors",
             "JetBrains Mono",
             "SIL Open Font License 1.1",
+            "epaint_default_fonts",
+            "Hack Regular",
+            "Ubuntu Light",
+            "emoji-icon-font",
             "libsdl-org/SDL",
             "ForzaTuningAdvisor",
             "eframe",
@@ -4445,11 +5121,12 @@ mod tests {
         let readme = include_str!("../README.md");
         for needle in [
             "Vader5Pro Haptic Manager for FH6",
-            "v0.1.0-beta.1",
+            "v0.2.0-beta",
+            "CHANGELOG.md",
             "Allow third-party apps to take over",
             "Vibration Scale",
             "Steam Input",
-            "Not affiliated with Flydigi, Valve, Microsoft, or Playground Games",
+            "not affiliated with Flydigi, Valve, Microsoft, or Playground Games",
             "SmartScreen",
             "cargo build --release",
         ] {

@@ -105,7 +105,12 @@ pub fn attach_parent_console() {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Mode {
     Normal,
-    Test { report_id: u8, with_checksum: bool },
+    /// `None` means the flag was not passed explicitly: `--test` then inherits
+    /// `report_id` / `with_checksum` from `config.json`.
+    Test {
+        report_id: Option<u8>,
+        with_checksum: Option<bool>,
+    },
     DumpUdp,
     MockFh6,
     Help,
@@ -145,7 +150,7 @@ where
     let mut it = args.into_iter();
     let mut selection: Option<Selection> = None;
     let mut report_id: Option<u8> = None;
-    let mut with_checksum = false;
+    let mut with_checksum: Option<bool> = None;
 
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -153,7 +158,7 @@ where
             "--dump-udp" => set_selection(&mut selection, Selection::DumpUdp)?,
             "--mock-fh6" => set_selection(&mut selection, Selection::MockFh6)?,
             "--help" | "-h" => set_selection(&mut selection, Selection::Help)?,
-            "--checksum" => with_checksum = true,
+            "--checksum" => with_checksum = Some(true),
             "--report-id" => {
                 let value = it
                     .next()
@@ -178,23 +183,23 @@ where
 
     match selection.unwrap_or(Selection::Normal) {
         Selection::Normal => {
-            if report_id.is_some() || with_checksum {
+            if report_id.is_some() || with_checksum.is_some() {
                 return Err("--report-id и --checksum используются только вместе с --test".into());
             }
             Ok(Mode::Normal)
         }
         Selection::Test => Ok(Mode::Test {
-            report_id: report_id.unwrap_or(0),
+            report_id,
             with_checksum,
         }),
         Selection::DumpUdp => {
-            if report_id.is_some() || with_checksum {
+            if report_id.is_some() || with_checksum.is_some() {
                 return Err("--report-id и --checksum используются только вместе с --test".into());
             }
             Ok(Mode::DumpUdp)
         }
         Selection::MockFh6 => {
-            if report_id.is_some() || with_checksum {
+            if report_id.is_some() || with_checksum.is_some() {
                 return Err("--report-id и --checksum используются только вместе с --test".into());
             }
             Ok(Mode::MockFh6)
@@ -339,15 +344,20 @@ fn write_counted(
     }
 }
 
-fn run_test(report_id: u8, with_checksum: bool) -> Result<(), String> {
+fn run_test(cfg: &Config, report_id: u8, with_checksum: bool) -> Result<(), String> {
+    let vid = cfg.vid;
+    let pid = cfg.pid;
     log_info!(
-        "[test] Flydigi Vader 5 Pro 37d7:2401 | report_id={report_id} (0x{report_id:02X}) checksum={with_checksum} | 33-байтная запись"
+        "[test] Flydigi Vader 5 Pro {vid:04x}:{pid:04x} | report_id={report_id} (0x{report_id:02X}) checksum={with_checksum} | 33-байтная запись"
     );
 
     let mut api = HidApi::new().map_err(|e| format!("HidApi::new: {e}"))?;
-    let list = hid::enumerate_vader(&mut api)?;
+    let list = hid::enumerate_hid(&mut api, vid, pid)?;
 
-    log_info!("[test] Найдено интерфейсов 37d7:2401: {}", list.len());
+    log_info!(
+        "[test] Найдено интерфейсов {vid:04x}:{pid:04x}: {}",
+        list.len()
+    );
     for info in &list {
         log_info!("  {info}");
     }
@@ -356,10 +366,13 @@ fn run_test(report_id: u8, with_checksum: bool) -> Result<(), String> {
         Some((info, reason)) => (info.clone(), reason),
         None => {
             return Err(if list.is_empty() {
-                "Flydigi Vader 5 Pro (37d7:2401) не найден. Подключите геймпад по USB или через 2.4G-донгл (не Bluetooth)".to_string()
+                format!(
+                    "Flydigi Vader 5 Pro ({vid:04x}:{pid:04x}) не найден. Подключите геймпад по USB или через 2.4G-донгл (не Bluetooth)"
+                )
             } else {
-                "интерфейсы 37d7:2401 найдены, но нет ни usage_page=0xFFA0, ни interface_number=1"
-                    .to_string()
+                format!(
+                    "интерфейсы {vid:04x}:{pid:04x} найдены, но нет ни usage_page=0xFFA0, ни interface_number=1"
+                )
             });
         }
     };
@@ -1322,6 +1335,7 @@ fn run_normal() -> Result<(), String> {
 
     let mut engine = HapticsEngine::from_config(&config);
     let mut output = [0u8; 4];
+    let mut peak_out = [0u8; 4];
     let mut last_sent: Option<[u8; 4]> = None;
     let mut last_send_at: Option<Instant> = None;
 
@@ -1639,6 +1653,9 @@ fn run_normal() -> Result<(), String> {
                 config.hid_min_delta,
             );
         }
+        for (peak, &level) in peak_out.iter_mut().zip(&output) {
+            *peak = (*peak).max(level);
+        }
 
         // --- Once-per-second status line.
         let status_now = Instant::now();
@@ -1664,12 +1681,14 @@ fn run_normal() -> Result<(), String> {
                 status_now.duration_since(at) <= Duration::from_millis(config.watchdog_ms)
             }) && latest.as_ref().map_or(false, |t| t.is_race_on);
             let peak = peaks.take();
+            let peak_out_snapshot = peak_out;
+            peak_out = [0; 4];
             let speed_kmh = current_speed_kmh(latest.as_ref(), racing_now);
             let gear = current_gear(latest.as_ref(), racing_now);
             let (hid_tx, hid_err, max_write_ms) = hid.take_stats();
 
             log_info!(
-                "[status] udp={:.0}/с (всего {}, брак {}) возраст={} race={} | L={} R={} LT={} RT={} | max_slip_f={:.2} max_slip_r={:.2} max_rumble={:.3} max_impact_m={:.4} max_crash_a={:.1} speed_kmh={:.1} max_rpm_r={:.3} g={} | hid={} hid_tx={}/с hid_err={} max_write_ms={:.1} | rate={}Гц",
+                "[status] udp={:.0}/с (всего {}, брак {}) возраст={} race={} | L={} R={} LT={} RT={} (pk {}/{}/{}/{}) | max_slip_f={:.2} max_slip_r={:.2} max_rumble={:.3} max_impact_m={:.4} max_crash_a={:.1} speed_kmh={:.1} max_rpm_r={:.3} g={} | hid={} hid_tx={}/с hid_err={} max_write_ms={:.1} | rate={}Гц",
                 pps,
                 total_packets,
                 total_bad,
@@ -1679,6 +1698,10 @@ fn run_normal() -> Result<(), String> {
                 output[CH_RIGHT_GRIP],
                 output[CH_LEFT_TRIGGER],
                 output[CH_RIGHT_TRIGGER],
+                peak_out_snapshot[CH_LEFT_GRIP],
+                peak_out_snapshot[CH_RIGHT_GRIP],
+                peak_out_snapshot[CH_LEFT_TRIGGER],
+                peak_out_snapshot[CH_RIGHT_TRIGGER],
                 peak.max_slip_f,
                 peak.max_slip_r,
                 peak.max_rumble,
@@ -1721,6 +1744,28 @@ fn run_normal() -> Result<(), String> {
     Ok(())
 }
 
+/// Loads `config.json` for `--test` without creating it or panicking on broken
+/// JSON; missing/unreadable files fall back to `Config::default()`.
+fn load_test_config() -> Config {
+    let path = config_path();
+    if !path.exists() {
+        return Config::default();
+    }
+    config::load(&path).unwrap_or_else(|_| Config::default())
+}
+
+/// Explicit CLI flags override `config.json`; unset flags inherit video/pid protocol.
+fn resolve_test_options(
+    cfg: &Config,
+    report_id: Option<u8>,
+    with_checksum: Option<bool>,
+) -> (u8, bool) {
+    (
+        report_id.unwrap_or(cfg.report_id),
+        with_checksum.unwrap_or(cfg.with_checksum),
+    )
+}
+
 fn run(mode: Mode) -> Result<(), String> {
     match mode {
         Mode::Help => {
@@ -1730,7 +1775,11 @@ fn run(mode: Mode) -> Result<(), String> {
         Mode::Test {
             report_id,
             with_checksum,
-        } => run_test(report_id, with_checksum),
+        } => {
+            let cfg = load_test_config();
+            let (report_id, with_checksum) = resolve_test_options(&cfg, report_id, with_checksum);
+            run_test(&cfg, report_id, with_checksum)
+        }
         Mode::DumpUdp => run_dump_udp(),
         Mode::MockFh6 => run_mock_fh6(),
         Mode::Normal => run_normal(),
@@ -1787,24 +1836,37 @@ mod tests {
         assert_eq!(
             parse_cli(args(&["--test"])).unwrap(),
             Mode::Test {
-                report_id: 0,
-                with_checksum: false
+                report_id: None,
+                with_checksum: None
             }
         );
         assert_eq!(
             parse_cli(args(&["--test", "--checksum", "--report-id", "3"])).unwrap(),
             Mode::Test {
-                report_id: 3,
-                with_checksum: true
+                report_id: Some(3),
+                with_checksum: Some(true)
             }
         );
         assert_eq!(
             parse_cli(args(&["--test", "--report-id=0x0A"])).unwrap(),
             Mode::Test {
-                report_id: 10,
-                with_checksum: false
+                report_id: Some(10),
+                with_checksum: None
             }
         );
+    }
+
+    #[test]
+    fn test_mode_inherits_config_ids_and_protocol_unless_cli_overrides() {
+        let mut cfg = Config::default();
+        cfg.vid = 0x1234;
+        cfg.pid = 0x5678;
+        cfg.report_id = 3;
+        cfg.with_checksum = true;
+        assert_eq!(resolve_test_options(&cfg, None, None), (3, true));
+        assert_eq!(resolve_test_options(&cfg, Some(0), Some(false)), (0, false));
+        assert_eq!(resolve_test_options(&cfg, Some(7), None), (7, true));
+        assert_eq!(resolve_test_options(&cfg, None, Some(false)), (3, false));
     }
 
     #[test]
